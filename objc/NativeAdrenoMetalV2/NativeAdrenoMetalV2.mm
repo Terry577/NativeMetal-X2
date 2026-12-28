@@ -390,8 +390,12 @@ static inline uint64_t nm_v2_fence_wait_timeout_ns(void) {
 #endif
 
 // Reflection-table types (NmAirInspectedReflection) are needed to turn AIR argument metadata into Metal
-// reflection objects.
+// reflection objects. Host tests (NM_V2_NO_AIR_COMPILER) include the header for its types only and feed
+// hand-built tables through the same builder.
 #if NM_V2_HAS_AIR_COMPILER
+#define NM_V2_HAS_AIR_REFLECTION_TYPES 1
+#elif defined(NM_V2_HOST_TEST) && __has_include("../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h")
+#include "../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
 #define NM_V2_HAS_AIR_REFLECTION_TYPES 1
 #else
 #define NM_V2_HAS_AIR_REFLECTION_TYPES 0
@@ -1414,7 +1418,7 @@ static NSError *nm_make_error(NSInteger code, NSString *msg) {
 }
 
 // Check sibling `NativeAdrenoMetal.publish` marker beside the bundle (Link Contract §1.2).
-static BOOL nm_check_publish_marker(void) {
+[[maybe_unused]] static BOOL nm_check_publish_marker(void) {
     Dl_info info{};
     if (!dladdr((const void *)&nm_check_publish_marker, &info) || !info.dli_fname) {
         return YES;
@@ -14864,7 +14868,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     }
     NMV2Texture *created = (NMV2Texture *)createdObj;
     NMV2Texture *result = created;
-    NMV2Texture *detachedParent = nil;
+    __attribute__((objc_precise_lifetime)) NMV2Texture *detachedParent = nil;
     BOOL retrackVolatile = NO;
     NMV2_LOCK_RAW(_purgeLock) {
         if (!_backingPurged && _res.token_id == snapTokId && _res.token_generation == snapTokGen) {
@@ -14900,6 +14904,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
             }
         }
     }
+    (void)detachedParent; // Retain until outside the purge lock.
     detachedParent = nil;
     if (retrackVolatile) {
         if (NMV2DeviceState *st = nm_v2_state(_device)) [st _trackVolatileResource:self];
@@ -20527,6 +20532,11 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
     _listeners = [[NSMutableArray alloc] init];
     if (iosEv) {
         _ioSurfaceSharedEvent = iosEv;
+#if defined(NM_V2_HOST_TEST)
+    } else if (getenv("NM_V2_HOST_LOCAL_EVENTS")) {
+        // Exercise the in-process shared event implementation without a kernel port.
+        _ioSurfaceSharedEvent = nil;
+#endif
     } else {
         Class cls = NSClassFromString(@"IOSurfaceSharedEvent");
         if (cls) {
@@ -23903,7 +23913,7 @@ static void nm_v2_note_ws_commit_cb(id cb) {
     (void)retainScratch;
 }
 
-static inline void nm_v2_wait_ws_commit_cb(void) {
+[[maybe_unused]] static inline void nm_v2_wait_ws_commit_cb(void) {
     id<MTLCommandBuffer> pending[kNMV2PendingWsCbCap] = {};
     size_t count = 0u;
     NMV2_LOCK_RAW(gNmV2LastWsCbLock) {
@@ -36234,6 +36244,12 @@ static NSString *nm_v2_msl_cache_dir(BOOL *outMetalSandboxNaming) {
             return;
         }
         BOOL metalNaming = NO;
+#if defined(NM_V2_HOST_TEST)
+        if (const char *cache = getenv("NM_V2_HOST_MSL_CACHE_DIR"); cache && cache[0]) {
+            sDir = [NSString stringWithUTF8String:cache];
+            return;
+        }
+#endif
         sDir = [nm_v2_pick_writable_cache_dir(@"NativeAdrenoMetalV2-msl-cache",
                                               "libraries", NO, &metalNaming) copy];
         sMetalNaming = metalNaming;
@@ -36246,6 +36262,12 @@ static NSString *nm_v2_msl_modules_cache_dir(void) {
     static NSString *sDir = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+#if defined(NM_V2_HOST_TEST)
+        if (const char *modules = getenv("CLANG_MODULE_CACHE_PATH"); modules && modules[0]) {
+            sDir = [NSString stringWithUTF8String:modules];
+            return;
+        }
+#endif
         sDir = [nm_v2_pick_writable_cache_dir(@"NativeAdrenoMetalV2-msl-modules",
                                               nullptr, YES, nullptr) copy];
     });
@@ -39935,6 +39957,114 @@ extern "C" id<MTLDevice> nm_v2_create_host_test_device(void) {
         ((void (*)(id, SEL))objc_msgSend)(deviceObj, initFQ);
     }
     return (id<MTLDevice>)deviceObj;
+}
+
+// Shared texture handles resolve their device from the registry ID stored on the IOSurface among the devices
+// Metal enumerates. The host test device is not one of them; a test points it at the registry ID of one that is.
+extern "C" void nm_v2_host_test_set_registry_id(id<MTLDevice> device, uint64_t registryID) {
+    NMV2DeviceState *state = nm_v2_state(device);
+    if (state) state->_registryID = registryID;
+}
+
+extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names_ex(MTLLinkedFunctions *lf,
+                                                                                NSArray *preloadedLibraries,
+                                                                                uint32_t *outMissing,
+                                                                                uint64_t *outHashXor);
+extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MTLLinkedFunctions *lf,
+                                                                             uint32_t *outMissing,
+                                                                             uint64_t *outHashXor) {
+    return nm_v2_host_test_collect_linked_function_names_ex(lf, nil, outMissing, outHashXor);
+}
+
+extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names_ex(MTLLinkedFunctions *lf,
+                                                                                NSArray *preloadedLibraries,
+                                                                                uint32_t *outMissing,
+                                                                                uint64_t *outHashXor) {
+    std::vector<uint8_t> hashes;
+    uint32_t missing = 0u;
+    NSArray<NMV2Function *> *fns = nm_v2_collect_linked_functions(lf, &hashes, &missing, preloadedLibraries);
+    if (outMissing) *outMissing = missing;
+    if (outHashXor) {
+        uint64_t acc = 0ULL;
+        for (size_t i = 0; i + 8 <= hashes.size(); i += 8) {
+            uint64_t w = 0ULL;
+            memcpy(&w, hashes.data() + i, 8);
+            acc = (acc * 1099511628211ULL) ^ w;
+        }
+        *outHashXor = acc;
+    }
+    NSMutableArray<NSString *> *names = [[NSMutableArray alloc] initWithCapacity:fns.count];
+    for (NMV2Function *f in fns) [names addObject:(f.name ?: @"")];
+    return names;
+}
+
+extern "C" NSArray<NSString *> *nm_v2_host_test_compute_linked_function_names(id<MTLFunction> fn,
+                                                                             MTLComputePipelineDescriptor *desc,
+                                                                             uint32_t *outMissing) {
+    NMV2Function *nfn = [fn isKindOfClass:[NMV2Function class]] ? (NMV2Function *)fn : nil;
+    NSArray *preloaded = nm_v2_effective_preloaded_libraries(desc.preloadedLibraries, nfn);
+    return nm_v2_host_test_collect_linked_function_names_ex(desc.linkedFunctions, preloaded, outMissing, nullptr);
+}
+
+extern "C" BOOL nm_v2_host_test_library_spec_cache_roundtrip(id<MTLLibrary> lib, NSString *fnName,
+                                                            const uint8_t fcHash[32], uint64_t *outHits,
+                                                            uint64_t *outMisses) {
+    if (![lib isKindOfClass:[NMV2Library class]] || !fnName || !fcHash) return NO;
+    NMV2Library *nvLib = (NMV2Library *)lib;
+    NSString *key = nm_v2_library_spec_cache_key(fnName, fcHash);
+    if (!key || [nvLib _newCachedSpecializedFunctionForKey:key] != nil) return NO;
+    NMV2Function *proto = nvLib->_functions[fnName];
+    if (!proto) return NO;
+    NMV2Function *compiled = nm_v2_clone_compiled_function(proto);
+    const uint32_t fakeIr3[4] = {0x11223344u, 0x03000000u, 0u, 0u};
+    compiled->_ir3Bytecode = [NSData dataWithBytes:fakeIr3 length:sizeof(fakeIr3)];
+    compiled->_constlenVec4s = 12u;
+    compiled->_fullRegs = 8u;
+    memcpy(compiled->_fcHash, fcHash, 32);
+    [nvLib _storeCachedSpecializedFunction:compiled forKey:key];
+    NMV2Function *c1 = [nvLib _newCachedSpecializedFunctionForKey:key];
+    NMV2Function *c2 = [nvLib _newCachedSpecializedFunctionForKey:key];
+    if (!c1 || !c2 || c1 == c2 || c1 == compiled || c2 == compiled) return NO;
+    c1->_specializedName = @"spec_alias_A";
+    c2.label = @"clone label";
+    if (c1->_ir3Bytecode != compiled->_ir3Bytecode || c2->_constlenVec4s != 12u || c2->_fullRegs != 8u ||
+        memcmp(c1->_fcHash, fcHash, 32) != 0 || compiled->_specializedName != nil || compiled.label != nil) {
+        return NO;
+    }
+    if (outHits) *outHits = nvLib->_diagSpecCacheHits;
+    if (outMisses) *outMisses = nvLib->_diagSpecCacheMisses;
+    return YES;
+}
+
+extern "C" id<MTLFunction> nm_v2_host_test_clone_compiled_function(id<MTLFunction> fn) {
+    return [fn isKindOfClass:[NMV2Function class]] ? nm_v2_clone_compiled_function((NMV2Function *)fn) : nil;
+}
+
+extern "C" void nm_v2_host_test_adopt_compile_options(id<MTLLibrary> lib, MTLCompileOptions *options) {
+    if ([lib isKindOfClass:[NMV2Library class]]) nm_v2_library_adopt_compile_options((NMV2Library *)lib, options);
+}
+
+#if NM_V2_HAS_AIR_REFLECTION_TYPES
+extern "C" BOOL nm_v2_host_test_install_inspected_reflection(id<MTLFunction> fn, const NmAirInspectedReflection *refl) {
+    if (!refl || ![(id)fn isKindOfClass:[NMV2Function class]]) return NO;
+    NMV2Function *nvFn = (NMV2Function *)fn;
+    NSArray<NMV2Argument *> *args = NMV2ReflectionObjectBuilder(*refl).arguments();
+    NMV2_LOCK(nvFn) {
+        nvFn->_airReflectionArguments = args;
+        nvFn->_hasAirReflectionArguments = YES;
+    }
+    return YES;
+}
+#endif
+
+extern "C" void nm_v2_host_test_hold_air_compiler_lock(id<MTLDevice> device, uint32_t holdUs,
+                                                       void (^acquired)(void)) {
+    NMV2DeviceState *st = nm_v2_state(device);
+    if (!st) return;
+    NMV2_AIR_COMPILER_LOCK(st) {
+        if (acquired) acquired();
+        usleep(holdUs);
+    }
 }
 
 extern "C" uint64_t nm_v2_host_test_buffer_tracking_root_token(id<MTLBuffer> buf) {

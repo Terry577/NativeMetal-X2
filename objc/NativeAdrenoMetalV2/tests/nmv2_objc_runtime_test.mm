@@ -298,9 +298,6 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
         "supportsCMPIndirectCommandBuffers", "supportsRaytracing", "supportsMeshShaders", "supportsSparseTextures",
         "supportsSparseHeaps", "supportsPlacementSparse", "supportsRasterOrderGroups",
         "areProgrammableSamplePositionsSupported",
-        "supportsArgumentBuffers",
-        "areBarycentricCoordsSupported",
-        "supportsShaderBarycentricCoordinates",
     };
     for (const char *name : unsupported) {
         if (getBool(name)) {
@@ -310,11 +307,14 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
     }
 
     NMV2_CAP_CHECK([dev queryTimestampFrequency] == 1000000000ULL);
-    NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == 0);
+    NMV2_CAP_CHECK(getBool("supportsArgumentBuffers"));
+    NMV2_CAP_CHECK(getBool("areBarycentricCoordsSupported"));
+    NMV2_CAP_CHECK(getBool("supportsShaderBarycentricCoordinates"));
+    NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == 2048);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes")) == 16);
     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceTextureAlignmentBytes")) == 16);
-    NMV2_CAP_CHECK([dev argumentBuffersSupport] == MTLArgumentBuffersTier1);
-    NMV2_CAP_CHECK(!getBool("supportsArgumentBuffersTier2"));
+    NMV2_CAP_CHECK([dev argumentBuffersSupport] == MTLArgumentBuffersTier2);
+    NMV2_CAP_CHECK(getBool("supportsArgumentBuffersTier2"));
     const MTLSize sparseSz = [dev sparseTileSizeWithTextureType:MTLTextureType2D
                                                     pixelFormat:MTLPixelFormatBGRA8Unorm
                                                     sampleCount:1];
@@ -2362,8 +2362,8 @@ static void test_cpu_error_preserves_shared_desc_arena(id<MTLDevice> dev) {
 }
 
 static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
-    // 1. Chrome 158: Metal3 defaults to NO, shared texture handles + GL caps advertised honestly.
-    assert(![dev supportsFamily:MTLGPUFamilyMetal3]);
+    // 1. The upstream host device advertises Metal3 by default.
+    assert([dev supportsFamily:MTLGPUFamilyMetal3]);
     assert([dev supportsFamily:MTLGPUFamilyMac2]);
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsSharedTextureHandles")));
     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsPrimitiveRestartOverride")));
@@ -2373,9 +2373,12 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
     assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsTexture2DMultisampleArray")));
     assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsCustomBorderColor")));
 
-    // 2. Working set cap is bounded <= 2 GiB (<= phys/4).
+    // 2. Check the exact app budget on both small and large unified-memory hosts.
     const uint64_t ws = [dev recommendedMaxWorkingSetSize];
-    assert(ws > 0ULL && ws <= 2048ULL * 1024ULL * 1024ULL);
+    const uint64_t phys = NSProcessInfo.processInfo.physicalMemory;
+    constexpr uint64_t mib = 1024ULL * 1024ULL;
+    const uint64_t cap = phys <= 9216*mib ? MIN(phys/4,1536*mib) : MIN(phys/2,5632*mib);
+    assert(ws > 0 && ws == cap);
 
     // 3. In-process MSL compiler argument formatting (macOS Metal 2.4 + Metal 3.1 + sorted macros).
     MTLCompileOptions *opt24 = [[MTLCompileOptions alloc] init];
@@ -2905,8 +2908,8 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
     id<MTLCommandQueue> q = [dev newCommandQueue];
     assert(q != nil);
 
-    // --- Part A: NATIVE_METAL_SINGLE_SAMPLE=1 (default) ---
-    unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+    // --- Part A: NATIVE_METAL_SINGLE_SAMPLE=1 (explicit opt-in since 1f675f9) ---
+    setenv("NATIVE_METAL_SINGLE_SAMPLE", "1", 1);
     assert([dev supportsTextureSampleCount:1]);
     assert([dev supportsTextureSampleCount:2]);
     assert([dev supportsTextureSampleCount:4]);
@@ -3108,6 +3111,12 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
         [cb waitUntilCompleted];
         assert(cb.error == nil);
     }
+    unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+    id<MTLTexture> defaultMsTex = [dev newTextureWithDescriptor:msDesc];
+    assert(defaultMsTex && defaultMsTex.sampleCount == 4);
+    assert(nm_v2_host_test_texture_hw_sample_count(defaultMsTex) == 4u);
+    assert(nm_v2_host_test_texture_layout(defaultMsTex) == nm_v2_host_test_texture_layout(trueMsTex));
+    assert(defaultMsTex.allocatedSize == trueMsTex.allocatedSize);
     restoreEnv();
 
     // --- Part C: Fix 2 pooled staging BO reuse + Shared vs Private RT zeroing ---
@@ -3134,6 +3143,11 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
         [blit copyFromTexture:srcUbwc sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(16, 16, 0)
                    sourceSize:MTLSizeMake(128, 128, 1) toTexture:dstUbwc destinationSlice:0 destinationLevel:0
             destinationOrigin:MTLOriginMake(0, 0, 0)];
+        // Distinct textures can use direct A2D. Also exercise a non-overlapping
+        // same-backing copy, which needs a second staging allocation.
+        [blit copyFromTexture:dstUbwc sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(128, 128, 1) toTexture:dstUbwc destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(128, 128, 0)];
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -3153,6 +3167,11 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
         [blit copyFromTexture:srcUbwc sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(16, 16, 0)
                    sourceSize:MTLSizeMake(128, 128, 1) toTexture:dstUbwc destinationSlice:0 destinationLevel:0
             destinationOrigin:MTLOriginMake(0, 0, 0)];
+        // Distinct textures can use direct A2D. Also exercise a non-overlapping
+        // same-backing copy, which needs a second staging allocation.
+        [blit copyFromTexture:dstUbwc sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(128, 128, 1) toTexture:dstUbwc destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(128, 128, 0)];
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
