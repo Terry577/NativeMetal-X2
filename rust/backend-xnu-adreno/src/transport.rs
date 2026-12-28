@@ -291,16 +291,34 @@ pub mod iokit {
     pub fn poll_status_tunnel_raw(
         connect: IoConnect,
         selector: u32,
-    ) -> Result<crate::abi::NativeAdrenoAbiStatus, XnuAdrenoError> {
-        let mut st = crate::abi::NativeAdrenoAbiStatus::default();
-        let out_bytes = unsafe {
-            core::slice::from_raw_parts_mut(
-                (&mut st as *mut crate::abi::NativeAdrenoAbiStatus).cast::<u8>(),
-                core::mem::size_of::<crate::abi::NativeAdrenoAbiStatus>(),
-            )
-        };
-        call_tunnel_raw(connect, selector, method::GET_STATUS, &[], out_bytes)?;
+    ) -> Result<NativeAdrenoAbiStatus, XnuAdrenoError> {
+        read_status_reply(|out| call_tunnel_raw(connect, selector, method::GET_STATUS, &[], out))
+    }
+
+    fn read_status_reply(
+        call: impl FnOnce(&mut [u8]) -> Result<usize, XnuAdrenoError>,
+    ) -> Result<NativeAdrenoAbiStatus, XnuAdrenoError> {
+        let mut st = NativeAdrenoAbiStatus::default();
+        // A successful trap with missing counters must not report a clean GPU.
+        let n = call(crate::abi::as_bytes_mut(&mut st))?;
+        if n != size_of::<NativeAdrenoAbiStatus>() {
+            return Err(XnuAdrenoError::AbiMismatch("invalid GET_STATUS reply length"));
+        }
         Ok(st)
+    }
+
+    #[test]
+    fn raw_status_requires_complete_fault_and_suspend_counters() {
+        for n in [0, 1, 8, 15, 17] {
+            assert!(matches!(read_status_reply(|_| Ok(n)), Err(XnuAdrenoError::AbiMismatch(_))));
+        }
+        let expected = NativeAdrenoAbiStatus { faults: 3, suspends: 9 };
+        assert_eq!(read_status_reply(|out| {
+            out.copy_from_slice(as_bytes(&expected));
+            Ok(out.len())
+        }), Ok(expected));
+        let error = XnuAdrenoError::IoKitError { method: method::GET_STATUS, status: -1 };
+        assert_eq!(read_status_reply(|_| Err(error.clone())), Err(error));
     }
 
     /// Executes `NativeAdrenoMethodWaitFence` directly on a `Tunnel`-mode IOKit connection
