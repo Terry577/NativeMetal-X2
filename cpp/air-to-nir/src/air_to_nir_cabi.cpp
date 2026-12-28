@@ -222,17 +222,24 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
     const bool is_a840 = ((chip_id & 0xffffff00u) == 0x44050a00u);
-    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750 && !is_a840) {
+    const bool is_x2_85 = chip_id == NM_AIR_CHIP_ADRENO_X2_85;
+    const bool is_gen8 = is_a840 || is_x2_85;
+    if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750 && !is_gen8) {
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
+#ifndef NM_AIR_HAS_MESA
+    // A parser-only build cannot validate the X2 compiler target, even on a warm cache.
+    if (is_x2_85) return NM_AIR_ERR_BACKEND_UNAVAILABLE;
+#endif
 
     auto *ctx = static_cast<NmAirCompiler *>(std::calloc(1, sizeof(NmAirCompiler)));
     if (!ctx) return NM_AIR_ERR_OUT_OF_MEMORY;
     ctx->chip_id = chip_id;
 
 #ifdef NM_AIR_HAS_MESA
-    if (is_a840) {
-        // Mesa freedreno_devices.py registers Adreno 840 (gen8_2_1) as 0xffff44050a31ULL.
+    if (is_gen8) {
+        // Mesa uses wildcard fuse bits for both Gen8 devices. The low 32 bits
+        // stay distinct (A840 0x44050a31, X2-85 0x44070031).
         // Try the full 64-bit Mesa chip_id first so ir3 receives genuine A8XX / a8xx_gen2
         // properties (has_fs_tex_prefetch=false, has_dp2acc=false, supports_double_threadsize=false,
         // has_dual_wave_dispatch=true, has_salu_int_narrowing_quirk=true, reg_size_vec4=128).
@@ -250,7 +257,12 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         info = fd_dev_info_raw(&ctx->dev_id);
     }
     const unsigned gen = info ? fd_dev_gen(&ctx->dev_id) : 0u;
-    if (!info || (gen != 7u && gen != 8u)) {
+    // Only the legacy A840 path above retries other IDs. X2-85 must resolve
+    // to its own a8xx_gen2 record in the pinned freedreno device table.
+    if (!info || (gen != 7u && gen != 8u) ||
+        (is_x2_85 && (gen != 8u || info != fd_dev_info_raw_by_name("Adreno (TM) X2-85") ||
+                      info->num_ccu != 6 || info->num_slices != 3 ||
+                      info->props.reg_size_vec4 != 128 || info->props.has_fs_tex_prefetch))) {
         std::free(ctx);
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
@@ -258,10 +270,10 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     // Compute shaders still upload CS driver params via ST6_CONSTANTS (wgoffsetConstid),
     // so keep load_shader_consts_via_preamble disabled on the compute ir3 compiler.
     ctx->dev_info.props.load_shader_consts_via_preamble = false;
-    if (alias_rt_disabled() || is_a840) {
+    if (alias_rt_disabled() || is_gen8) {
         ctx->dev_info.props.has_alias_rt = false;
     }
-    if (chip_id == NM_AIR_CHIP_ADRENO_750 || is_a840) {
+    if (chip_id == NM_AIR_CHIP_ADRENO_750 || is_gen8) {
         // On Adreno 750/840 (a7xx_gen3 / gen8), keep standard wave-0 preambles (`has_early_preamble = false`)
         // because NativeMetal updates SP_GFX_BINDLESS_BASE across draws of the same PSO.
         ctx->dev_info.props.has_early_preamble = false;
@@ -270,7 +282,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     // Adreno 750/840 (a7xx_gen3 / gen8): enable load_shader_consts_via_preamble=true so
     // ir3_imm_const_to_preamble() lowers 100% of VS/FS shader immediates into the wave-0 shader
     // preamble (mov + stsc), eliminating CP_LOAD_STATE6(ST6_CONSTANTS, SS6_DIRECT) corruption.
-    if ((chip_id == NM_AIR_CHIP_ADRENO_750 || is_a840) && !preamble_consts_disabled()) {
+    if ((chip_id == NM_AIR_CHIP_ADRENO_750 || is_gen8) && !preamble_consts_disabled()) {
         ctx->dev_info_gfx.props.load_shader_consts_via_preamble = true;
     }
     struct ir3_compiler_options opts{};
@@ -384,6 +396,30 @@ const char *nm_air_compiler_revision(void) {
 
 uint32_t nm_air_compiler_chip_id(const NmAirCompiler *compiler) {
     return compiler ? compiler->chip_id : 0u;
+}
+
+NmAirStatus nm_air_compiler_target(const NmAirCompiler *compiler, NmAirTargetInfo *out_target) {
+    if (!out_target) return NM_AIR_ERR_INVALID_ARGUMENT;
+    *out_target = {};
+    if (!compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
+#ifdef NM_AIR_HAS_MESA
+    const auto *gfx = compiler->ir3_gfx ? compiler->ir3_gfx : compiler->ir3;
+    if (!gfx || !gfx->dev_id || !gfx->info) return NM_AIR_ERR_BACKEND_UNAVAILABLE;
+    const char *name = fd_dev_name(gfx->dev_id);
+    if (!name) return NM_AIR_ERR_UNSUPPORTED_CHIP;
+    out_target->mesa_chip_id = gfx->dev_id->chip_id;
+    out_target->mesa_name = name;
+    out_target->chip_id = compiler->chip_id;
+    out_target->gen = gfx->gen;
+    out_target->num_ccu = gfx->info->num_ccu;
+    out_target->num_slices = gfx->info->num_slices;
+    out_target->reg_size_vec4 = gfx->info->props.reg_size_vec4;
+    out_target->has_fs_tex_prefetch = gfx->info->props.has_fs_tex_prefetch;
+    out_target->load_gfx_consts_via_preamble = gfx->info->props.load_shader_consts_via_preamble;
+    return NM_AIR_OK;
+#else
+    return NM_AIR_ERR_BACKEND_UNAVAILABLE;
+#endif
 }
 
 NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
@@ -2389,6 +2425,10 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
     if (!vs || !out_link) return NM_AIR_ERR_INVALID_ARGUMENT;
     if (vs->stage != NM_AIR_STAGE_VERTEX || (fs && fs->stage != NM_AIR_STAGE_FRAGMENT)) {
         return NM_AIR_ERR_INVALID_ARGUMENT;
+    }
+    if (fs && vs->chip_id != fs->chip_id &&
+        (vs->chip_id == NM_AIR_CHIP_ADRENO_X2_85 || fs->chip_id == NM_AIR_CHIP_ADRENO_X2_85)) {
+        return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
     std::memset(out_link, 0, sizeof(*out_link));
     out_link->pos_loc = 0xFFu;

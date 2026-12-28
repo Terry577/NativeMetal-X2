@@ -53,7 +53,7 @@ def main():
               '-I',root/'schema/include','-I',pm/'include','-I',pm/'third_party/mesa-registers/generated',
               '-I',air/'include','-I',air/'src','-I',fe]
     if not args.reference:
-        common += ['-DNM_SURFACE_X2_85=1']
+        common += ['-DNM_ADRENO_X2_85=1']
     flags = ['-DHAVE_FUNC_ATTRIBUTE_PACKED=1','-DNM_AIR_HAS_MESA=1','-DUTIL_ARCH_LITTLE_ENDIAN=1',
              '-DUTIL_ARCH_BIG_ENDIAN=0','-DHAVE_PTHREAD=1','-DHAVE_TIMESPEC_GET=1','-DHAVE_STRUCT_TIMESPEC=1']
     for d, dirs in [(m,['include','src','src/compiler','src/compiler/nir','src/compiler/spirv',
@@ -88,10 +88,15 @@ def main():
         '-framework','IOSurface','-framework','IOGPU','-framework','IOKit','-o',binary)
     info = dict(CFBundleExecutable=name,CFBundleIdentifier='local.nativemetal.'+name,
                 CFBundleVersion='1',CFBundlePackageType='BNDL',LSMinimumSystemVersion='27.0',
-                NSPrincipalClass='NativeAdrenoMetalDevice' if args.reference else 'SurfaceX285MetalDevice')
+                NSPrincipalClass='NativeAdrenoMetalDevice' if args.reference else 'AdrenoX285MetalDevice')
     (contents/'Info.plist').write_bytes(plistlib.dumps(info))
     run('codesign','--force','--sign','-','--timestamp=none',contents.parent)
     run('codesign','--verify','--strict',contents.parent)
+    if not args.reference:
+        run('clang++','-std=c++20','-fobjc-arc','-I',root/'schema/include',
+            '-framework','Foundation','-framework','Metal','-framework','IOKit',
+            root/'tools/x2/inspect.mm','-o',out/'x2-inspect')
+        run(out/'x2-inspect','--load')
     deps = subprocess.check_output(['otool','-L',binary],text=True)
     print(deps)
     if any(x in deps.lower() for x in ['vulkan','turnip','libllvm','metal2vulkan']):

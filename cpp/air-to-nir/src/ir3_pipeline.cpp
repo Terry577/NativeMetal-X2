@@ -495,7 +495,14 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
     mark_readonly_global_loads(nir);
     nir_lower_global_vars_to_local(nir);
     nir_opt_deref(nir);
-    nir_lower_small_const_arrays(nir, 16);
+    // iceland's extra Mesa pass is absent from the public Mesa pin. Keep it
+    // when available. With stock NIR, local array accesses are lowered by the
+    // existing post-unroll nir_lower_indirect_derefs_to_if_else_trees below.
+    []<typename Shader>(Shader *s) {
+        if constexpr (requires { nir_lower_small_const_arrays(s, 16); }) {
+            nir_lower_small_const_arrays(s, 16);
+        }
+    }(nir);
     nir_opt_find_array_copies(nir);
     nir_opt_copy_prop_vars(nir);
     nir_opt_dead_write_vars(nir);
@@ -1637,7 +1644,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         if (safe_delay_nir) ralloc_free(safe_delay_nir);
         if (global_opt_fallback_nir) ralloc_free(global_opt_fallback_nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
-        res.error_detail = "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary";
+        res.error_detail = "ir3_shader_get_variant failed to emit IR3 binary for requested Adreno target";
         return res;
     }
 

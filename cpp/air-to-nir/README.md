@@ -2,6 +2,35 @@
 
 Self-contained C++20 compiler frontend and Adreno 740 (`chip_id=0x43050a01`) IR3 backend for `NativeMetal` (`sheng`, macOS 27.3 `26C5035r`).
 
+## Surface X2-85 compiler verification
+
+Run this in the workspace containing `NativeMetal-X2` after building the host Mesa
+compiler archives. It tests compilation and linkage on the Mac without opening a GPU.
+
+```sh
+python3 NativeMetal-X2/cpp/air-to-nir/tools/test_x2_85_air.py \
+  --msl-compiler in-process --mesa-src .build/mesa-src \
+  --mesa-build .build/mesa-host --out .build/air-tests
+```
+
+`in-process` uses the macOS MTLCompiler request 13 interface used by
+`NativeAdrenoMetalV2`. Select `--msl-compiler xcrun` to use an installed Xcode
+Metal Toolchain. Neither mode switches compilers or skips missing Mesa inputs.
+The public Mesa pin lacks the extra `nir_lower_small_const_arrays` pass used by
+the iceland fork. The C++20 integration detects that pass and retains the normal
+post-unroll indirect array lowering in both configurations.
+
+The test compiles the same vertex and fragment functions with two values of
+function constant 7 for X2-85, A840, A740 and A750. It checks cache keys,
+cold and warm IR3 bytes, serialized reflection, descriptors, pipeline linkage,
+missing constants and unsupported IDs. The X2-85 runs also write `.nir`, `.ir3`
+and `.disasm` files. The compiler reports the requested ID and the live Mesa
+graphics compiler's target separately through `nm_air_compiler_target`.
+Only the exact Surface service ID `0x44070031` maps to Mesa `0xffff44070031`
+(`a8xx_gen2`, six CCUs and three slices). The A840 and X2-85 binaries may
+match for these functions, but they use distinct cache entries. Pixel output
+and device-service identity require a separate Surface run.
+
 ## Hard Architectural Guarantees
 
 - **Zero `metal2vulkan` / `m2v` / Turnip / Vulkan runtime dependency** — links only against Mesa's pinned compiler static archives (`85fda3b36405bcaea8bffc64aa4f2651dc90770d`: `libnir.a`, `libfreedreno_ir3.a`, `libir3encode.a`, `libir3decode.a`, `libisaspec.a`, `libcompiler.a`, `libfreedreno_common.a`, `libmesa_util*.a`, `libblake3.a`) and system `libz`/`libc++`/`libSystem`.

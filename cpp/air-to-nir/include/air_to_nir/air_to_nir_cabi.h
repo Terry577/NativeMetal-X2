@@ -15,11 +15,25 @@ extern "C" {
 #define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
 #define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
 #define NM_AIR_CHIP_ADRENO_840      UINT32_C(0x44050a01)
+#define NM_AIR_CHIP_ADRENO_X2_85    UINT32_C(0x44070031)
 #define NM_AIR_CABI_VERSION         UINT32_C(5) /* v5: NmAirFuncConstValue 32-byte data[32] for 64-bit/bfloat FCs */
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
 #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
 
 typedef struct NmAirCompiler NmAirCompiler;
+
+/* Actual device selected for graphics compilation. mesa_name is borrowed from Mesa. */
+typedef struct NmAirTargetInfo {
+    uint64_t mesa_chip_id;
+    const char *mesa_name;
+    uint32_t chip_id; /* requested kernel/ABI target */
+    uint32_t gen;
+    uint32_t num_ccu;
+    uint32_t num_slices;
+    uint32_t reg_size_vec4;
+    uint32_t has_fs_tex_prefetch;
+    uint32_t load_gfx_consts_via_preamble;
+} NmAirTargetInfo;
 
 typedef enum NmAirShaderStage {
     NM_AIR_STAGE_VERTEX   = 0,
@@ -442,6 +456,8 @@ typedef struct NmAirFunctionDesc {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler);
 void        nm_air_compiler_destroy(NmAirCompiler *compiler);
 int         nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler);
+uint32_t    nm_air_compiler_chip_id(const NmAirCompiler *compiler);
+NmAirStatus nm_air_compiler_target(const NmAirCompiler *compiler, NmAirTargetInfo *out_target);
 const char *nm_air_compiler_revision(void);
 
 NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,

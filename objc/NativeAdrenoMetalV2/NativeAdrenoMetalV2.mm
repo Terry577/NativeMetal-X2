@@ -551,6 +551,9 @@ static const char *nm_v2_air_cache_dir(void) {
         NSFileManager *fm = [NSFileManager defaultManager];
         const char *dirEnv = getenv("NATIVE_METAL_CACHE_DIR");
         const BOOL isExplicitEnv = (dirEnv && dirEnv[0] != '\0');
+#ifdef NM_ADRENO_X2_85
+        if (!isExplicitEnv) return; // Never write into a shared system or user cache.
+#endif
         if (isExplicitEnv) {
             NSString *dir = [NSString stringWithUTF8String:dirEnv];
             if (!dir || dir.length == 0) return;
@@ -1328,7 +1331,9 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
     if (!self || (!port && !kNMV2AllowNullAcceleratorPort)) return nil;
     if (port) {
         IOObjectRetain(port);
+#ifndef NM_ADRENO_X2_85
         if (!gNmv2DiagAccelPort) gNmv2DiagAccelPort = port;
+#endif
     }
     _acceleratorPort = port;
     _didModifyFastLock = OS_UNFAIR_LOCK_INIT;
@@ -2076,6 +2081,9 @@ static int nm_v2_dpu_ubwc_ws_reg(uint64_t linVa, uint32_t linSz, uint64_t compVa
 }
 
 __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
+#ifdef NM_ADRENO_X2_85
+    return;
+#endif
     const char *prog = getprogname();
     if (!prog || strcmp(prog, "WindowServer") != 0) return;
 
@@ -3006,7 +3014,14 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
     if (!_backendBox) return nil;
     _acceleratorPort = _backendBox->_acceleratorPort;
     _dev = _backendBox->_dev;
-    nm_v2_device_get_info(_dev, &_devInfo);
+    if (nm_v2_device_get_info(_dev, &_devInfo) != NM_V2_OK) return nil;
+#if defined(NM_ADRENO_X2_85)
+    if (!NM_IS_ADRENO_X2_85_CHIP_ID(_devInfo.chip_id) ||
+        _devInfo.gmem_bytes != NM_ADRENO_X2_85_GMEM_BYTES) return nil;
+#else
+    // The ordinary system bundle must never opt a desktop into this experiment.
+    if (NM_IS_ADRENO_X2_85_CHIP_ID(_devInfo.chip_id)) return nil;
+#endif
     if (!port || IORegistryEntryGetRegistryEntryID(port, &_registryID) != KERN_SUCCESS) {
         _registryID = _devInfo.chip_id ? (uint64_t)_devInfo.chip_id : (uint64_t)NM_ADRENO740_CHIP_ID;
     }
@@ -3031,7 +3046,7 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
         dispatch_queue_set_specific(_presentQueue, &kNMV2PresentQueueKey, (__bridge void *)self, nullptr);
     }
     extern void nm_v2_maybe_install_uncap_present_hook(void);
-    nm_v2_maybe_install_uncap_present_hook();
+    if (!NM_IS_ADRENO_X2_85_CHIP_ID(_devInfo.chip_id)) nm_v2_maybe_install_uncap_present_hook();
     _deferredReleaseQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.deferred-release",
                                                   DISPATCH_QUEUE_SERIAL);
     _ioSurfaceMaintQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.iosurface-maint",
@@ -11330,10 +11345,18 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
                                                               error:(NSError **)error;
 @end
 
+#if defined(NM_ADRENO_X2_85)
+// No MetalPluginClassName registration. Only the offscreen harness invokes this class.
+@interface AdrenoX285MetalDevice : NSObject
++ (id<MTLDevice>)newDeviceWithService:(io_service_t)port;
++ (BOOL)snapshot:(id<MTLDevice>)device counters:(NmV2TelemetrySnapshot *)counters;
+@end
+#else
 // Principal discovery shell (`MetalPluginClassName` in Info.plist).
 @interface NativeAdrenoMetalDevice : IOGPUMetalDevice
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 @end
+#endif
 
 // ============================================================================
 // Implementations
@@ -17360,10 +17383,11 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         NmAirStatus ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
 #if NM_V2_HAS_AIR_CACHE
         const char *cacheDir = nm_v2_air_cache_dir();
-        const char *sysCacheDir = nm_v2_system_air_cache_dir();
+        const bool isX285 = NM_IS_ADRENO_X2_85_CHIP_ID(st->_devInfo.chip_id);
+        const char *sysCacheDir = isX285 ? nullptr : nm_v2_system_air_cache_dir();
         BOOL seedPackAllowMmap = NO;
-        const char *seedPack = nm_v2_bundle_air_seed_pack_path(&seedPackAllowMmap);
-        const char *seedDir = nm_v2_bundle_air_seed_cache_dir();
+        const char *seedPack = isX285 ? nullptr : nm_v2_bundle_air_seed_pack_path(&seedPackAllowMmap);
+        const char *seedDir = isX285 ? nullptr : nm_v2_bundle_air_seed_cache_dir();
         const bool captureDebug =
             ((req.flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0u);
         static std::atomic<uint32_t> sAirCacheWritableHits{0};
@@ -17573,6 +17597,16 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             fn->_airCompiledOwner = nil;
             fn->_hasAirCompiled = NO;
         }
+#if defined(NM_ADRENO_X2_85)
+        if (compiled.reflection.chip_id != NM_ADRENO_X2_85_CHIP_ID) {
+            nm_air_shader_free(&compiled);
+            if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Wrong AIR shader target");
+            return NO;
+        }
+        fprintf(stderr, "[X2-85] AIR stage=%u target=%#x IR3=%zu bytes cache=%s\n",
+                compiled.reflection.stage, compiled.reflection.chip_id, (size_t)compiled.ir3_byte_count,
+                cacheHit ? "hit" : "miss");
+#endif
         fn->_airCompiled = compiled;
         memcpy(fn->_fcHash, localFcHash, 32);
 
@@ -32878,6 +32912,7 @@ static inline Class nm_v2_device_superclass(void) {
 
 - (NSString *)name {
     NMV2DeviceState *st = nm_v2_state(self);
+    if (st && NM_IS_ADRENO_X2_85_CHIP_ID(st->_devInfo.chip_id)) return @"Qualcomm Adreno X2-85 (NativeMetal V2)";
     if (st && NM_IS_ADRENO840_CHIP_ID(st->_devInfo.chip_id)) return @"Qualcomm Adreno 840 (NativeMetal V2)";
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
         ? @"Qualcomm Adreno 750 (NativeMetal V2)"
@@ -32927,6 +32962,7 @@ static inline Class nm_v2_device_superclass(void) {
 - (uint64_t)featureProfile { return 10002; }
 - (NSString *)productName {
     NMV2DeviceState *st = nm_v2_state(self);
+    if (st && NM_IS_ADRENO_X2_85_CHIP_ID(st->_devInfo.chip_id)) return @"Qualcomm Adreno X2-85";
     if (st && NM_IS_ADRENO840_CHIP_ID(st->_devInfo.chip_id)) return @"Qualcomm Adreno 840";
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
         ? @"Qualcomm Adreno 750"
@@ -32955,6 +32991,7 @@ static inline Class nm_v2_device_superclass(void) {
 - (void)setQosLevel:(NSUInteger)level { (void)level; }
 - (NSString *)familyName {
     NMV2DeviceState *st = nm_v2_state(self);
+    if (st && NM_IS_ADRENO_X2_85_CHIP_ID(st->_devInfo.chip_id)) return @"AdrenoX2-85";
     if (st && NM_IS_ADRENO840_CHIP_ID(st->_devInfo.chip_id)) return @"Adreno840";
     return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
 }
@@ -39512,7 +39549,12 @@ static Class nm_v2_metal_device_class(void) {
         nm_v2_register_spi_protocols();
         Class base = objc_getClass("_MTLDevice");
         if (!base) base = [NSObject class];
+#if defined(NM_ADRENO_X2_85)
+        Class cls = objc_allocateClassPair(base, "NMV2AdrenoX285Device", 0);
+        if (!cls) return;
+#else
         Class cls = objc_allocateClassPair(base, "NMV2MetalDevice", 0);
+#endif
         if (!cls) {
             cls = objc_getClass("NMV2MetalDevice");
             deviceCls = cls;
@@ -39553,7 +39595,7 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
     return deviceObj;
 }
 
-#ifndef NM_V2_HOST_TEST
+#if !defined(NM_V2_HOST_TEST) && !defined(NM_ADRENO_X2_85)
 namespace {
 struct NmV2GopModeWire { uint32_t version, format; uint64_t width, height, stride, bytes; };
 struct NmV2GopWaitWire { uint64_t timeout_ms; };
@@ -39816,6 +39858,35 @@ static void nm_v2_start_gpu_scanout_thread(io_service_t port, id<MTLDevice> devi
 } // namespace
 #endif
 
+#if defined(NM_ADRENO_X2_85)
+@implementation AdrenoX285MetalDevice
++ (id<MTLDevice>)newDeviceWithService:(io_service_t)port {
+    if (!port || !getprogname() || !strcmp(getprogname(), "WindowServer")) return nil;
+    const char *enable = getenv("NM_ADRENO_X2_85");
+    if (!enable || strcmp(enable, "offscreen")) return nil;
+    NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
+    if (!state) return nil;
+    auto compiler = [state _acquireAirCompiler];
+    if (!compiler) return nil;
+    NmAirTargetInfo target{};
+    const NmAirStatus result = nm_air_compiler_target(compiler.get(), &target);
+    [state _releaseAirCompiler:std::move(compiler)];
+    if (result != NM_AIR_OK || target.chip_id != state->_devInfo.chip_id ||
+        target.mesa_chip_id != 0xffff44070031ULL || target.gen != 8 ||
+        target.num_ccu != 6 || target.num_slices != 3) return nil;
+    fprintf(stderr,"[X2-85] hardware_id=unavailable kernel=%#x mesa=%#llx name=%s "
+                   "gen=%u ccu=%u slices=%u gmem=%#x va_start=%#llx\n",
+            target.chip_id, (unsigned long long)target.mesa_chip_id,
+            target.mesa_name, target.gen, target.num_ccu, target.num_slices,
+            state->_devInfo.gmem_bytes, (unsigned long long)state->_devInfo.va_start);
+    return nm_v2_make_metal_device(state);
+}
++ (BOOL)snapshot:(id<MTLDevice>)device counters:(NmV2TelemetrySnapshot *)counters {
+    NMV2DeviceState *state = nm_v2_state(device);
+    return state && nm_v2_device_get_telemetry(state->_dev, counters) == NM_V2_OK;
+}
+@end
+#else
 @implementation NativeAdrenoMetalDevice
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
@@ -39847,6 +39918,7 @@ static void nm_v2_start_gpu_scanout_thread(io_service_t port, id<MTLDevice> devi
     return (NativeAdrenoMetalDevice *)deviceObj;
 }
 @end
+#endif
 
 #ifdef NM_V2_HOST_TEST
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void) {

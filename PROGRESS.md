@@ -5,7 +5,7 @@
 | 阶段 | 主机状态 | 下一步 |
 | --- | --- | --- |
 | M0 | 原版基线已复现，完整 A840 构建阻塞 | 确认公开 Mesa 的 IR3 接口，保留失败记录 |
-| M1 | 开发中 | 真实 AIR 与冷、热缓存，独立进程加载 |
+| M1 | 主机编译及插件加载通过 | Surface 真实芯片信息与服务连接待验 |
 | M2 | 开发中 | 普通和预备提交、显式等待与哨兵 |
 | M3 | 开发中 | 布局、实际命令流和动态像素测试程序 |
 
@@ -26,4 +26,18 @@
 python3.14 tools/x2/prepare.py
 python3.14 tools/x2/x285_host_probe.py
 python3.14 tools/x2/build.py --reference
+```
+
+## M1 设备、编译器与加载
+
+- X2-85 使用独立的精确芯片 ID。740、750、840 的设备行为保留。通用驱动不以某款计算机名称判断 GPU，特定设备的服务选择在测试工具中完成。
+- Mesa 实际查表为 `0xffff44070031`，Gen8 Gen2，6 CCU、3 slices。公开 Mesa 不含一加分支引用的私有 NIR 优化，编译期探测后使用既有的间接数组降低路径。没有替换芯片或改用其他渲染器。
+- 真实 AIR 2.9 两阶段 × 两组函数常量 × 四种芯片，16 次 IR3 冷编译、热缓存逐字节比较及错误目标拒绝通过，ASan/UBSan 复测通过。C11 无 Mesa 负例、缺失常量、未知 ID、跨芯片链接负例均执行。见 m1-air-verified.log、m1-air-sanitized.log、m1-schema.log。
+- arm64 独立 bundle 编译、签名、依赖检查及加载通过。类名为 AdrenoX285MetalDevice。主机替身设备查询返回 0x44070031，VA 从 4 GiB 开始，打开和关闭各一次，未提交任务。该次集成使用正在开发的 M2/M3 工作树，见 m1-adreno.log 与 m1-device.log。原始硬件 ID 在服务 ABI 中不可见，真机需另行比对。
+- Xcode 缺少独立 metal 工具。已在主机经系统 MTLCompiler 生成测试库，不要求安装额外系统组件。所有新增工具按独立进程调用，未替换注册插件。
+
+```sh
+python3.14 cpp/air-to-nir/tools/test_x2_85_air.py --msl-compiler in-process --mesa-src ../.build/mesa-src --mesa-build ../.build/mesa-host --out ../.build/air-tests
+python3.14 tools/x2/build.py
+../.build/surface/x2-inspect --load
 ```

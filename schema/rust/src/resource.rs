@@ -3,6 +3,8 @@ use core::mem::{align_of, offset_of, size_of};
 pub const ADRENO740_CHIP_ID: u32 = 0x4305_0A01;
 pub const ADRENO750_CHIP_ID: u32 = 0x4305_1401;
 pub const ADRENO840_CHIP_ID: u32 = 0x4405_0A01;
+pub const ADRENO_X2_85_CHIP_ID: u32 = 0x4407_0031;
+pub const ADRENO_X2_85_GMEM_BYTES: u32 = 3 * 5376 * 1024;
 pub const ADRENO840_CHIP_MASK: u32 = 0xFFFF_FF00;
 pub const ADRENO840_CHIP_PREFIX: u32 = 0x4405_0A00;
 
@@ -12,9 +14,32 @@ pub const fn is_adreno840_chip(chip_id: u32) -> bool {
 }
 
 #[inline]
-pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {
-    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID || is_adreno840_chip(chip_id)
+pub const fn is_adreno_x2_85_chip(chip_id: u32) -> bool {
+    chip_id == ADRENO_X2_85_CHIP_ID
 }
+
+#[inline]
+pub const fn is_gen8_chip(chip_id: u32) -> bool {
+    is_adreno840_chip(chip_id) || is_adreno_x2_85_chip(chip_id)
+}
+
+#[inline]
+pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {
+    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID || is_gen8_chip(chip_id)
+}
+
+#[test]
+fn x2_85_admission_is_exact() {
+    for id in [ADRENO740_CHIP_ID, ADRENO750_CHIP_ID, ADRENO840_CHIP_ID, 0x4405_0a31, 0x4407_0031] {
+        assert!(is_supported_adreno_chip(id));
+        assert_eq!(is_gen8_chip(id), id >= 0x4400_0000);
+    }
+    assert!(!is_adreno840_chip(ADRENO_X2_85_CHIP_ID));
+    for other in [0, 0x4407_0030, 0x4407_0032, 0x4407_0041, u32::MAX] {
+        assert!(!is_supported_adreno_chip(other));
+    }
+}
+
 pub const ADRENO740_GMEM_BASE: u64 = 0x0000_0000_0100_0000;
 pub const ADRENO740_GMEM_BYTES: u32 = 3_145_728;
 pub const ADRENO740_VA_START: u64 = 0x0000_0001_0000_0000;

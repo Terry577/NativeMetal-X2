@@ -568,6 +568,13 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     put_u32(buf, NM_AIR_CABI_VERSION);
     put_u32(buf, chip_id);
     put_lstr(buf, nm_air_compiler_revision());
+    if (chip_id == NM_AIR_CHIP_ADRENO_X2_85) {
+        // Keep A7xx/A840 cache keys byte-for-byte stable. Include the X2
+        // target policy and its optional delay-slot override in X2 keys.
+        put_lstr(buf, "x2-85/a8xx-gen2/v1");
+        const char *force_safe = std::getenv("NM_AIR_FORCE_SAFE_DELAY");
+        put_u8(buf, force_safe && force_safe[0] && force_safe[0] != '0');
+    }
     const char *ir3_dbg = std::getenv("IR3_SHADER_DEBUG");
     put_lstr(buf, ir3_dbg ? ir3_dbg : "");
     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
@@ -1412,9 +1419,8 @@ NmAirStatus nm_air_compile_cached(NmAirCompiler *compiler,
                                (req->missing_linked_function_count == 0);
     const bool want_debug_text = (req->flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0;
 
-    extern uint32_t nm_air_compiler_chip_id(const NmAirCompiler *compiler);
-    const uint32_t chip_id = nm_air_compiler_chip_id(compiler);
-    const uint32_t eff_chip = chip_id ? chip_id : NM_AIR_CHIP_ADRENO_740;
+    const uint32_t eff_chip = nm_air_compiler_chip_id(compiler);
+    if (!eff_chip) return NM_AIR_ERR_UNSUPPORTED_CHIP;
 
     NmAirCacheKey key{};
     bool have_key = false;

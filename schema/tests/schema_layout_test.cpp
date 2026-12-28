@@ -13,6 +13,14 @@
 #include "native_metal/resource_contract.h"
 #include "native_metal/rpc_protocol.h"
 
+static_assert(NM_IS_ADRENO_X2_85_CHIP_ID(0x44070031));
+static_assert(!NM_IS_ADRENO840_CHIP_ID(NM_ADRENO_X2_85_CHIP_ID));
+static_assert(NM_IS_GEN8_CHIP_ID(0x44050a31) && NM_IS_GEN8_CHIP_ID(0x44070031));
+static_assert(NM_IS_SUPPORTED_ADRENO_CHIP_ID(NM_ADRENO740_CHIP_ID));
+static_assert(NM_IS_SUPPORTED_ADRENO_CHIP_ID(NM_ADRENO750_CHIP_ID));
+static_assert(!NM_IS_SUPPORTED_ADRENO_CHIP_ID(0x44070041)); // X2-90
+static_assert(NM_ADRENO_X2_85_GMEM_BYTES == 3 * 5376 * 1024);
+
 static void test_crc32_vector() {
     const char *msg = "123456789";
     uint32_t crc = nm_crc32_update(0, reinterpret_cast<const uint8_t *>(msg), 9);

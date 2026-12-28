@@ -6308,8 +6308,14 @@ pub extern "C" fn nm_v2_pipeline_cache_key_digest_ex(
         } else {
             Vec::new()
         };
+        // The frontend passes the kernel chip ID in the low 32 feature bits.
+        // Preserve existing cache digests on legacy chips.
         let key = PipelineCacheKeyInput {
-            chip_id: ADRENO740_CHIP_ID,
+            chip_id: if native_metal_schema::is_adreno_x2_85_chip(driver_feature_bits as u32) {
+                native_metal_schema::ADRENO_X2_85_CHIP_ID
+            } else {
+                ADRENO740_CHIP_ID
+            },
             compiler_rev: rev_str.to_string(),
             shader_abi,
             shader_content_hash: sh,
