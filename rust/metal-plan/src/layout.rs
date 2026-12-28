@@ -2,7 +2,8 @@
 //! GOP 3048x2032@120Hz scanout contract, and complete 10-dimension PipelineCacheKey (Phase 4 ready).
 
 use native_metal_schema::{
-    is_adreno840_chip, is_supported_adreno_chip, visibility_flags, ImageLayout,
+    is_adreno840_chip, is_adreno_x2_85_chip, is_gen8_chip, is_supported_adreno_chip,
+    visibility_flags, ImageLayout, ADRENO_X2_85_GMEM_BYTES,
     NmResourceDescriptor, PixelFormat, ADRENO740_CHIP_ID, ADRENO740_LINEAR_ALIGN_BGRA8,
     ADRENO740_LINEAR_ALIGN_RGBA16F, ADRENO750_CHIP_ID, GOP_SCANOUT_HEIGHT,
     GOP_SCANOUT_STRIDE_BYTES, GOP_SCANOUT_WIDTH,
@@ -13,9 +14,47 @@ use native_metal_schema::{
 /// `tu_pass.cc:748-835`, `fd6_gmem_cache.h`).
 pub const ADRENO740_GMEM_USABLE_BYTES: u32 = 0x002F_4000; // 3 MiB - 48 KiB color CCU @ 0x2F4000
 pub const ADRENO750_GMEM_USABLE_BYTES: u32 = 0x002A_C000; // 3 MiB - 6*48 KiB VPC attr buf - 48 KiB color CCU
-// Adreno 840 (0x44050a31, 18 MiB GMEM, 6 CCUs): matches kA840GmemDepthCcuOffset = 0x0fcc000 in
-// `cpp/pm4-a740/src/ib_writer.cpp:727` & `gmem_a740.cpp:1510` (15.80 MiB, exact multiple of 0x6000).
-pub const ADRENO840_GMEM_USABLE_BYTES: u32 = 0x00FC_C000;
+/// Mesa 85fda3b36405, fd6_calc_gmem_cache_offsets on the six-CCU Gen8 Gen2 devices.
+/// These are offsets from the start of GMEM, even for SYSMEM passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gen8CacheOffsets {
+    pub bv_pos: u32,
+    pub attr: u32,
+    pub pos: u32,
+    pub color: u32,
+    pub depth: u32,
+}
+
+pub const fn gen8_cache_offsets(chip_id: u32, gmem: bool) -> Option<Gen8CacheOffsets> {
+    let capacity = if is_adreno_x2_85_chip(chip_id) {
+        ADRENO_X2_85_GMEM_BYTES
+    } else if is_adreno840_chip(chip_id) {
+        18 << 20
+    } else {
+        return None;
+    };
+    // Per CCU, in KiB. Match cpp/pm4-a740/include/pm4_a740/gen8_cache.hpp.
+    let sizes = if gmem { [32, 48, 24, 16, 256] } else { [32, 128, 64, 128, 192] };
+    let mut offsets = [0; 5];
+    let mut remaining = capacity;
+    let mut i = 0;
+    while i < sizes.len() {
+        let bytes = 6 * 1024 * sizes[i];
+        if remaining < bytes {
+            return None;
+        }
+        remaining -= bytes;
+        offsets[i] = remaining;
+        i += 1;
+    }
+    Some(Gen8CacheOffsets {
+        bv_pos: offsets[0], attr: offsets[1], pos: offsets[2],
+        color: offsets[3], depth: offsets[4],
+    })
+}
+
+pub const ADRENO840_GMEM_USABLE_BYTES: u32 =
+    gmem_usable_bytes_for_chip(native_metal_schema::ADRENO840_CHIP_ID);
 pub const ADRENO840_TILE_MAX_W: u32 = 4032;
 pub const ADRENO840_TILE_MAX_H: u32 = 4032;
 
@@ -23,10 +62,12 @@ pub const ADRENO840_TILE_MAX_H: u32 = 4032;
 pub const fn gmem_usable_bytes_for_chip(chip_id: u32) -> u32 {
     if chip_id == ADRENO750_CHIP_ID {
         ADRENO750_GMEM_USABLE_BYTES
-    } else if is_adreno840_chip(chip_id) {
-        ADRENO840_GMEM_USABLE_BYTES
-    } else {
+    } else if chip_id == ADRENO740_CHIP_ID {
         ADRENO740_GMEM_USABLE_BYTES
+    } else if let Some(offsets) = gen8_cache_offsets(chip_id, true) {
+        offsets.depth
+    } else {
+        0
     }
 }
 pub const ADRENO740_TILE_ALIGN_W: u32 = 96;
@@ -941,6 +982,12 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
     allow_gmem_flag: bool,
     has_self_feedback: bool,
 ) -> RenderModeDecision {
+    if !is_supported_adreno_chip(chip_id) {
+        return RenderModeDecision::Sysmem { reason: "unsupported_chip" };
+    }
+    if is_adreno_x2_85_chip(chip_id) {
+        return RenderModeDecision::Sysmem { reason: "x2_85_sysmem_only" };
+    }
     if !allow_gmem_flag {
         return RenderModeDecision::Sysmem {
             reason: "gmem_disabled_by_batch_flag",
@@ -1089,12 +1136,12 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
         max_pixels = max_pixels.min((nblocks * gmem_align) / cpp);
     }
 
-    let hw_tile_max_w = if is_adreno840_chip(chip_id) {
+    let hw_tile_max_w = if is_gen8_chip(chip_id) {
         ADRENO840_TILE_MAX_W
     } else {
         ADRENO740_TILE_MAX_W
     };
-    let hw_tile_max_h = if is_adreno840_chip(chip_id) {
+    let hw_tile_max_h = if is_gen8_chip(chip_id) {
         ADRENO840_TILE_MAX_H
     } else {
         ADRENO740_TILE_MAX_H

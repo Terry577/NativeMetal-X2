@@ -1199,12 +1199,12 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
     }
-    if (!writer.is_a840()) {
+    if (!writer.is_gen8()) {
         st = writer.emit_reg32(ccu_cntl);
         if (st != NM_EMIT_OK) return st;
     }
 
-    // Canonical Sysmem CCU layout (A740/A750: 0x180000 FULL; A840: 18 MiB GMEM / 6-CCU A8XX layout).
+    // Canonical Sysmem CCU layout (A740/A750: 0x180000 FULL; Gen8: device-specific CCU + VPC partition).
     // All targets in SYSMEM (golden sub1:3077 RB_BUFFER_CNTL = 0x3ff).
     const auto buf_cntl = RB_BUFFER_CNTL(
         A7XX,
@@ -1444,7 +1444,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     push_bunch(tpl_dst_msaa.reg, static_cast<uint32_t>(tpl_dst_msaa.value));
     push_bunch(gras_spos.reg, static_cast<uint32_t>(gras_spos.value));
     push_bunch(rb_spos.reg, static_cast<uint32_t>(rb_spos.value));
-    if (!writer.is_a840()) {
+    if (!writer.is_gen8()) {
         // On A8XX, 0xb304 is TPL1_BIN_SIZE (already set by emit_bin_size_regs).
         push_bunch(tpl_spos.reg, static_cast<uint32_t>(tpl_spos.value));
     }
@@ -1776,6 +1776,18 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
                                              bool emit_dynamic,
                                              NmDynPipeRegCache *dyn_cache = nullptr,
                                              bool rast_only = false) {
+    if (writer.is_x2_85()) {
+        if (pl.sample_count > 1 || ((pl.fs_flags >> 8) & 0xffu) != 0)
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        if (mrt_ext && mrt_ext->mrt_count > 8)
+            return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+        const uint32_t count = mrt_ext ? mrt_ext->mrt_count : 1;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t fmt = mrt_ext ? mrt_ext->mrts[i].pixel_format : pl.mrt0_format;
+            if (fmt != NM_FMT_NONE && fmt != NM_FMT_BGRA8_UNORM && fmt != NM_FMT_RGBA8_UNORM)
+                return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        }
+    }
     // A740 SP_{VS,PS}_BASE requires 128-byte (icache block) alignment (`tu_shader.cc:1892`, #199.4).
     if (pl.vs_va == 0 || (pl.vs_va & 0x7Fu) != 0 || pl.fs_va == 0 || (pl.fs_va & 0x7Fu) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
@@ -2031,7 +2043,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     const auto sp_mode = A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL);
     // Match Mesa Turnip tu_pipeline.cc:1370 (0x0000009f): NEVER set gfx_bindless=0xff inside
     // pipeline CRB (bindless invalidation uses standalone PKT4 when SP_GFX_BINDLESS_BASE changes).
-    const auto sp_upd = writer.is_a840()
+    const auto sp_upd = writer.is_gen8()
         ? SP_UPDATE_CNTL(
               A8XX,
               .vs_state = true, .hs_state = true, .ds_state = true, .gs_state = true,
@@ -2101,7 +2113,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         .defer_wave_alloc_dis = true,
         .evict_buf_mode = 1,
     );
-    const auto ps_wave = writer.is_a840()
+    const auto ps_wave = writer.is_gen8()
         ? SP_PS_WAVE_CNTL(A8XX, .varyings = enable_varyings)
         : SP_PS_WAVE_CNTL(A7XX, .threadsize = ps_ts, .varyings = enable_varyings);
     const uint32_t fb_fetch_mask = (pl.fs_flags >> 8u) & 0xFFu;
@@ -2140,7 +2152,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     // Mesa tu_pipeline.cc:3393-3414 & tu_shader.cc:2559,2597):
     //   SP_BLEND_CNTL / RB_BLEND_CNTL follow blend state (`blend_uses_dual_src`), while
     //   SP_PS_OUTPUT_CNTL / RB_PS_OUTPUT_CNTL / OUTPUT_MASK follow shader outputs (`fs_dual_src_blend`).
-    const auto sp_blend = writer.is_a840()
+    const auto sp_blend = writer.is_gen8()
         ? SP_BLEND_CNTL(
               A8XX,
               .enable_blend = blend_mask,
@@ -2476,7 +2488,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         st = writer.emit_context_reg_bunch(xs_ps_crb, sizeof(xs_ps_crb) / sizeof(xs_ps_crb[0]));
         if (st != NM_EMIT_OK) return st;
 
-        if (writer.is_a840()) {
+        if (writer.is_gen8()) {
             // Mesa tu_shader.cc:2164-2185, 2289-2294: A8XX requires RB_PS_CNTL and zeroed
             // SP_{HS,DS,GS}_BASE for disabled shader stages.
             const auto rb_ps = RB_PS_CNTL(
@@ -2501,13 +2513,13 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         vpc_crb[vpc_crb_n++] = {vs_out_cntl.reg, static_cast<uint32_t>(vs_out_cntl.value)};
         vpc_crb[vpc_crb_n++] = {vpc_vs.reg, static_cast<uint32_t>(vpc_vs.value)};
         vpc_crb[vpc_crb_n++] = {vpc_clip.reg, static_cast<uint32_t>(vpc_clip.value)};
-        if (!writer.is_a840()) {
+        if (!writer.is_gen8()) {
             // A6/A7-only V2 mirror regs; on A8XX, 0x9314 is VPC_ATTR_BUF_GMEM_SIZE!
             vpc_crb[vpc_crb_n++] = {vpc_clip2.reg, static_cast<uint32_t>(vpc_clip2.value)};
         }
         vpc_crb[vpc_crb_n++] = {gras_clip.reg, static_cast<uint32_t>(gras_clip.value)};
         vpc_crb[vpc_crb_n++] = {vpc_siv.reg, static_cast<uint32_t>(vpc_siv.value)};
-        if (!writer.is_a840()) {
+        if (!writer.is_gen8()) {
             vpc_crb[vpc_crb_n++] = {vpc_siv2.reg, static_cast<uint32_t>(vpc_siv2.value)};
         }
         vpc_crb[vpc_crb_n++] = {gras_siv.reg, static_cast<uint32_t>(gras_siv.value)};
@@ -2593,7 +2605,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             st = writer.emit_reg32(r);
             if (st != NM_EMIT_OK) return st;
         }
-        if (writer.is_a840()) {
+        if (writer.is_gen8()) {
             // Mesa tu_shader.cc:2682: A8XX RB_LB_PARAM_LIMIT (0x8866); skip A7XX
             // VPC_RAST_STREAM_CNTL_V2 (0x9317 = A8XX VPC_POS_BUF_GMEM_BASE!).
             st = writer.emit_reg32_raw(RB_LB_PARAM_LIMIT(A8XX, .primallocthreshold = 7u));
@@ -2641,7 +2653,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             st = writer.emit_reg32(r);
             if (st != NM_EMIT_OK) return st;
         }
-        if (writer.is_a840()) {
+        if (writer.is_gen8()) {
             const auto stereo = GRAS_SU_STEREO_CNTL(A8XX, .dword = 0u);
             if (!use_dyn_cache ||
                 !dyn_cache->matches_or_record(8u, stereo.reg, static_cast<uint32_t>(stereo.value))) {
@@ -2662,7 +2674,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
                 st = writer.emit_reg32(vfd0);
                 if (st != NM_EMIT_OK) return st;
             }
-            if (writer.is_a840()) {
+            if (writer.is_gen8()) {
                 const auto pvic = PC_VS_INPUT_CNTL(
                     A8XX, .instr_cnt = 0u, .sideband_cnt = vs_sideband_cnt);
                 if (!use_dyn_cache ||
@@ -2702,7 +2714,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     if (emit_dynamic) {
         st = writer.emit_pkt4(vfd0.reg, vfd_cntls, 7);
         if (st != NM_EMIT_OK) return st;
-        if (writer.is_a840()) {
+        if (writer.is_gen8()) {
             st = writer.emit_reg32_raw(PC_VS_INPUT_CNTL(
                 A8XX, .instr_cnt = 0u, .sideband_cnt = vs_sideband_cnt));
         }
@@ -2759,7 +2771,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             st = writer.emit_reg32(rb_cntl);
         }
         if (st != NM_EMIT_OK) return st;
-        if (writer.is_a840()) {
+        if (writer.is_gen8()) {
             st = writer.emit_reg32_raw(SP_MRT_BLEND_CNTL_REG(
                 A8XX, static_cast<int>(i),
                 .color_blend_en = bl,
@@ -3036,7 +3048,7 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
         const auto vzmax = GRAS_CL_VIEWPORT_ZCLAMP_MAX(A7XX, idx, .gras_cl_viewport_zclamp_max = zmax);
         bunch[bunch_n++] = {vzmin.reg, static_cast<uint32_t>(vzmin.value)};
         bunch[bunch_n++] = {vzmax.reg, static_cast<uint32_t>(vzmax.value)};
-        if (writer.is_a840()) {
+        if (writer.is_gen8()) {
             const auto rbzmin8 = RB_VIEWPORT_ZCLAMP_MIN_REG(
                 A8XX, static_cast<int>(idx), .rb_viewport_zclamp_min_reg = zmin);
             const auto rbzmax8 = RB_VIEWPORT_ZCLAMP_MAX_REG(
@@ -3045,7 +3057,7 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
             bunch[bunch_n++] = {rbzmax8.reg, static_cast<uint32_t>(rbzmax8.value)};
         }
     }
-    if (!writer.is_a840()) {
+    if (!writer.is_gen8()) {
         const auto rbzmin = RB_VIEWPORT_ZCLAMP_MIN(A7XX, .rb_viewport_zclamp_min = rb_zmin);
         const auto rbzmax = RB_VIEWPORT_ZCLAMP_MAX(A7XX, .rb_viewport_zclamp_max = rb_zmax);
         bunch[bunch_n++] = {rbzmin.reg, static_cast<uint32_t>(rbzmin.value)};
@@ -3159,7 +3171,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
     const auto vfd0 = A6XX_VFD_CNTL_0(.fetch_cnt = pl.attr_count, .decode_cnt = pl.attr_count);
     NmEmitStatus st = writer.emit_reg32(vfd0);
     if (st != NM_EMIT_OK) return st;
-    if (writer.is_a840()) {
+    if (writer.is_gen8()) {
         // Mesa tu_shader.cc:2561-2578: A8XX PC_VS_INPUT_CNTL must match VFD_CNTL_0 attr_in + sideband_cnt.
         st = writer.emit_reg32_raw(PC_VS_INPUT_CNTL(
             A8XX, .instr_cnt = pl.attr_count, .sideband_cnt = writer.vs_sideband_cnt()));
@@ -3206,7 +3218,7 @@ NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayl
         .zfunc = map_compare_func(pl.depth_compare_func),
         .z_clamp_enable = true,
         .z_read_enable = ztest,
-        .o_depth_01_clamp_en = writer.is_a840(),
+        .o_depth_01_clamp_en = writer.is_gen8(),
     );
     const auto gras_dc = GRAS_SU_DEPTH_CNTL(A7XX, .z_test_enable = ztest);
     // Decode front/back stencil compare func & fail/zpass/zfail ops (#199.4):
@@ -3409,8 +3421,8 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
                                    bool is_reuse,
                                    uint32_t saved_clear_depth_bits) {
     lrz_out = NmSysmemLrzState{};
-    const bool is_a840 = writer.is_a840();
-    if (is_a840) {
+    const bool gen8 = writer.is_gen8();
+    if (writer.is_a840()) {
         static const bool sDisableA840Lrz = []() {
             const char *e = getenv("NATIVE_METAL_DISABLE_A840_LRZ");
             return e && e[0] != '\0' && e[0] != '0';
@@ -3450,7 +3462,7 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
     uint64_t lrz_layer_size = 0ULL;
     uint64_t lrz_dbl_size = 0ULL;
     uint64_t lrz_total_size = 0ULL;
-    if (is_a840) {
+    if (gen8) {
         // Exact Mesa fdl6_lrz_layout_init<A8XX> for Adreno 840 (gen8_2_1, num_slices=3, 1x MSAA, 1 layer):
         //   lrz_block = {192, 128}, per_slice_block = {8, 16} tiles, FC RAM = 2048 B,
         //   sizeof(fd_lrzfc_layout<A8XX>) = 0x7f40 (rounded to 0x8000 = 32 KiB).
@@ -3519,7 +3531,7 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
     };
     NmEmitStatus st = writer.emit_context_reg_bunch(lrz_buf_crb, sizeof(lrz_buf_crb) / sizeof(lrz_buf_crb[0]));
     if (st != NM_EMIT_OK) return st;
-    if (is_a840) {
+    if (gen8) {
         // Native A8XX register 0x8110 (bypass A7XX->A8XX remapper where 0x8110 was GRAS_MODE_CNTL).
         st = writer.emit_reg32_raw(GRAS_LRZ_BUFFER_SLICE_PITCH(A8XX, .dword = static_cast<uint32_t>(lrz_slice_pitch)));
         if (st != NM_EMIT_OK) return st;
@@ -3543,7 +3555,7 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
         const uint32_t w_clr = static_cast<uint32_t>(ev_clr.value);
         st = writer.emit_pkt7(CP_EVENT_WRITE7, &w_clr, 1);
         if (st != NM_EMIT_OK) return st;
-        if (is_a840) {
+        if (gen8) {
             st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
             if (st != NM_EMIT_OK) return st;
         }
@@ -3972,16 +3984,16 @@ NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bi
     NmEmitStatus st = writer.emit_reg64(bl, 0);
     if (st != NM_EMIT_OK) return st;
     if (!emit_update_cntl) return NM_EMIT_OK;
-    if (writer.is_a840()) {
-        if (!a840_keep_bindless_const_reload()) return NM_EMIT_OK;
+    if (writer.is_gen8()) {
+        if (writer.is_a840() && !a840_keep_bindless_const_reload()) return NM_EMIT_OK;
         return writer.emit_reg32_raw(SP_UPDATE_CNTL(A8XX, .dword = 0u));
     }
     return writer.emit_reg32(SP_UPDATE_CNTL(A7XX, .gfx_bindless = 0xFFu));
 }
 
 NmEmitStatus emit_graphics_bindless_update(IbWriter &writer) {
-    if (writer.is_a840()) {
-        if (!a840_keep_bindless_const_reload()) return NM_EMIT_OK;
+    if (writer.is_gen8()) {
+        if (writer.is_a840() && !a840_keep_bindless_const_reload()) return NM_EMIT_OK;
         return writer.emit_reg32_raw(SP_UPDATE_CNTL(A8XX, .dword = 0u));
     }
     return writer.emit_reg32(SP_UPDATE_CNTL(A7XX, .gfx_bindless = 0xFFu));
@@ -3995,8 +4007,8 @@ NmEmitStatus emit_compute_bindless(IbWriter &writer, uint32_t slot, uint64_t bin
         slot, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = bindless_va});
     NmEmitStatus st = writer.emit_reg64(bl, 0);
     if (st != NM_EMIT_OK) return st;
-    if (writer.is_a840()) {
-        if (!a840_keep_bindless_const_reload()) return NM_EMIT_OK;
+    if (writer.is_gen8()) {
+        if (writer.is_a840() && !a840_keep_bindless_const_reload()) return NM_EMIT_OK;
         return writer.emit_reg32_raw(SP_UPDATE_CNTL(A8XX, .dword = 0u));
     }
     return writer.emit_reg32(SP_UPDATE_CNTL(A7XX, .cs_bindless = 0xFFu));

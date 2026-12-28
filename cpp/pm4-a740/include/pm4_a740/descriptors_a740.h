@@ -198,7 +198,7 @@ NmEmitStatus nm_a840_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
 NmEmitStatus nm_a840_pack_sampler_descriptor(const NmA740SamplerDescParams *params,
                                              uint32_t out_dwords[16]);
 
-/* Chip-dispatched helpers: route Adreno 840 (0x44050aXX) to A8XX descriptors and A740/A750 to A6XX/A7XX. */
+/* Chip-dispatched helpers: route Adreno 840 and X2-85 to A8XX descriptors and A740/A750 to A6XX/A7XX. */
 NmEmitStatus nm_pm4_pack_buffer_descriptor(uint32_t chip_id, uint64_t gpu_va, uint64_t size_bytes,
                                            uint32_t out_dwords[16]);
 NmEmitStatus nm_pm4_pack_texture_descriptor(uint32_t chip_id, const NmA740TextureDescParams *params,

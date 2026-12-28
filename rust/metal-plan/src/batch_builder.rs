@@ -690,9 +690,7 @@ impl CommandPlan {
     /// Configure target GPU chip ID (e.g. `ADRENO750_CHIP_ID = 0x43051401`) so GMEM tile
     /// budgeting matches hardware VPC attr-buf + CCU carveouts.
     pub fn set_chip_id(&mut self, chip_id: u32) {
-        if chip_id != 0 {
-            self.chip_id = chip_id;
-        }
+        self.chip_id = chip_id;
     }
 
     #[inline]
@@ -2902,6 +2900,15 @@ impl CommandPlan {
         if self.active_pass_id != 0 {
             return Err(PlanError::PassAlreadyOpen(self.active_pass_id));
         }
+        if !native_metal_schema::is_supported_adreno_chip(self.chip_id) {
+            note_reject_detail(format!("unsupported chip {:#010x}", self.chip_id));
+            return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+        }
+        let x2 = native_metal_schema::is_adreno_x2_85_chip(self.chip_id);
+        if x2 {
+            // Suppress GMEM eligibility and pass fusion even after a pooled plan is reused.
+            self.batch_flags &= !(batch_flags::ALLOW_GMEM_BINNING | batch_flags::ALLOW_UBWC);
+        }
         self.committed = true;
 
         if !pre_resolved {
@@ -3690,6 +3697,10 @@ impl CommandPlan {
                         resolve_descs.clear();
                         resolve_atts.clear();
                         let samples = rp.sample_count.max(1);
+                        if x2 && (samples != 1 || array_len > 1 || rp.depth_stencil_attachment.is_some()) {
+                            note_reject_detail(format!("pass {pass_id}: X2-85 requires single-sample 2D color"));
+                            return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                        }
                         if !matches!(samples, 1 | 2 | 4) {
                             return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                         }
@@ -7391,6 +7402,22 @@ impl CommandPlan {
             }
         }
 
+        if x2 {
+            for r in &resources {
+                if r.layout != ImageLayout::Linear as u16
+                    || (r.pixel_format != PixelFormat::None as u16
+                        && r.pixel_format != PixelFormat::Bgra8Unorm as u16
+                        && r.pixel_format != PixelFormat::Rgba8Unorm as u16)
+                {
+                    note_reject_detail(format!(
+                        "X2-85 unsupported layout {} or format {} on resource {}",
+                        r.layout, r.pixel_format, r.token.id
+                    ));
+                    return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                }
+            }
+        }
+
         // Pre-check all bounds that `serialize_command_batch_inprocess` enforces before
         // mutating `cache_tracker` (`C1-P1.2`), so Phase 2 unlocked serialization cannot fail.
         if u32::try_from(commands.len()).is_err()
@@ -9354,6 +9381,89 @@ mod deferred_store_action_tests {
             }
         }
         panic!("BeginPass command not found in frozen batch");
+    }
+
+    #[test]
+    fn gen8_cache_offsets_follow_physical_capacity() {
+        use crate::layout::{gen8_cache_offsets, gmem_usable_bytes_for_chip};
+        use native_metal_schema::{
+            ADRENO740_CHIP_ID, ADRENO750_CHIP_ID, ADRENO840_CHIP_ID, ADRENO_X2_85_CHIP_ID,
+        };
+        let chip = ADRENO_X2_85_CHIP_ID;
+        for (gmem, expected) in [
+            (false, [0xf90000, 0xed0000, 0xe70000, 0xdb0000, 0xc90000]),
+            (true, [0xf90000, 0xf48000, 0xf24000, 0xf0c000, 0xd8c000]),
+        ] {
+            let c = gen8_cache_offsets(chip, gmem).unwrap();
+            assert_eq!([c.bv_pos, c.attr, c.pos, c.color, c.depth], expected);
+        }
+        assert_eq!(gmem_usable_bytes_for_chip(chip), 0xd8c000);
+        assert_eq!(gmem_usable_bytes_for_chip(ADRENO840_CHIP_ID), 0xfcc000);
+        assert_eq!(gmem_usable_bytes_for_chip(ADRENO750_CHIP_ID), 0x2ac000);
+        assert_eq!(gmem_usable_bytes_for_chip(ADRENO740_CHIP_ID), 0x2f4000);
+        assert_eq!(gmem_usable_bytes_for_chip(0x4407_0041), 0);
+        assert_eq!(gen8_cache_offsets(0x4407_0041, true), None);
+    }
+
+    #[test]
+    fn x2_85_never_enables_gmem_or_ubwc_and_rejects_unsupported_passes() {
+        use native_metal_schema::ADRENO_X2_85_CHIP_ID;
+        let flags = batch_flags::ALLOW_GMEM_BINNING | batch_flags::ALLOW_UBWC;
+        let freeze = |chip, format, samples| {
+            let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+            let mut cache = CacheOwnershipTracker::default();
+            let pitch = required_linear_bytes_per_row_msaa(format as u16, 64, samples);
+            let texture = reg
+                .register_resource(
+                    make_tex_desc(
+                        1, 0x1_2000_0000, u64::from(pitch) * 64, format,
+                        ImageLayout::Linear, 64, 64, pitch,
+                    ),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, flags);
+            plan.set_chip_id(chip);
+            let rp = RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture,
+                    resolve_texture: None,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::Store,
+                    clear_value: [0; 4],
+                }],
+                depth_stencil_attachment: None,
+                render_width: 64,
+                render_height: 64,
+                sample_count: samples,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            };
+            plan.begin_render_pass_with_desc(rp, true).unwrap();
+            plan.end_render_pass().unwrap();
+            plan.freeze_to_batch(&reg, &mut cache, 1)
+        };
+        for format in [PixelFormat::Bgra8Unorm, PixelFormat::Rgba8Unorm] {
+            let frozen = freeze(ADRENO_X2_85_CHIP_ID, format, 1).unwrap();
+            let hdr = validate_command_batch(&frozen.batch_bytes, 1).unwrap();
+            assert_eq!(hdr.flags & flags, 0);
+            let p = extract_begin_pass_payload(&frozen.batch_bytes);
+            assert_eq!(p.render_mode, RenderMode::Sysmem as u32);
+            assert_eq!(p.colors[0].layout, ImageLayout::Linear as u16);
+        }
+        for (chip, format, samples) in [
+            (0, PixelFormat::Bgra8Unorm, 1),
+            (0x4407_0041, PixelFormat::Bgra8Unorm, 1),
+            (ADRENO_X2_85_CHIP_ID, PixelFormat::Bgra8Unorm, 4),
+            (ADRENO_X2_85_CHIP_ID, PixelFormat::Rgba16Float, 1),
+        ] {
+            assert!(matches!(
+                freeze(chip, format, samples),
+                Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
+            ));
+        }
     }
 
     #[test]

@@ -1617,7 +1617,8 @@ pub extern "C" fn nm_v2_device_get_info(
             *out_info = NmV2DeviceInfo {
                 chip_id: if di.chip_id != 0 { di.chip_id } else { ADRENO740_CHIP_ID },
                 gmem_bytes: if di.gmem_bytes != 0 { di.gmem_bytes } else { ADRENO740_GMEM_BYTES },
-                gpu_core_count: 8,
+                // No shader-core count is exposed for X2. Slices and CCUs are distinct units.
+                gpu_core_count: if native_metal_schema::is_adreno_x2_85_chip(di.chip_id) { 0 } else { 8 },
                 owned_coherent: u32::from(g.backend.owned_is_coherent()),
                 va_start: di.va_start,
                 va_size: di.va_size,
@@ -9059,6 +9060,13 @@ fn batch_commit_impl(
         }
         let d = unsafe { &*dev };
         let b = unsafe { &*batch };
+        let x2 = native_metal_schema::is_adreno_x2_85_chip(d.chip_id);
+        if x2 && ["NATIVE_METAL_SKIP_COMPUTE", "NATIVE_METAL_SKIP_SHADERS",
+                  "NATIVE_METAL_SKIP_BATCH_ID", "NATIVE_METAL_SKIP_HUGE_WORDS",
+                  "NATIVE_METAL_PROFILE_PASSES"].iter().any(|name| std::env::var_os(name).is_some()) {
+            // Debug skip switches must not turn a hardware test into a successful CP_NOP.
+            return NM_V2_ERR_UNSUPPORTED;
+        }
         // C2-P0.5: Reject committing a batch against a different device than created it.
         if b.owner_device_id != d.device_id {
             return NM_V2_ERR_INVALID_ARG;
@@ -9093,7 +9101,7 @@ fn batch_commit_impl(
                 .get_or_init(|| format!("/tmp/nm_prof_trigger_{}", std::process::id()));
             let mut hit = false;
             let mut path: Option<String> = None;
-            if prof_mode == 0 {
+            if !x2 && prof_mode == 0 {
                 if (next_id % 10) == 0 && std::path::Path::new(pid_trig).exists() {
                     hit = true;
                     path = Some(pid_trig.clone());
@@ -9292,7 +9300,7 @@ fn batch_commit_impl(
                 let lrz_disabled = *LRZ_DISABLED.get_or_init(|| {
                     matches!(std::env::var("NATIVE_METAL_DISABLE_LRZ").as_deref(), Ok(v) if !v.is_empty() && v != "0")
                 });
-                if !lrz_disabled {
+                if !x2 && !lrz_disabled {
                     // Only allocate the 2 MiB wired LRZ scratch BO when a batch actually contains
                     // a depth pass (2D desktop/UI clients with color-only passes pay 0 bytes!).
                     let has_depth_rp = opt_prepared
@@ -9371,7 +9379,7 @@ fn batch_commit_impl(
                 let vsc_disabled = *VSC_DISABLED.get_or_init(|| {
                     matches!(std::env::var("NATIVE_METAL_DISABLE_HW_VSC").as_deref(), Ok(v) if !v.is_empty() && v != "0")
                 });
-                if !vsc_disabled {
+                if !x2 && !vsc_disabled {
                     let has_rp = opt_prepared.as_ref().map_or_else(
                         || taken_plan.pass_count() > 0,
                         |p| p.telemetry.sysmem_pass_count > 0 || p.telemetry.gmem_pass_count > 0,
@@ -9710,7 +9718,7 @@ fn batch_commit_impl(
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         let borrowed_pm4 = {
             static GMEM_IB2_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let enable_ib2 = *GMEM_IB2_ENABLED.get_or_init(|| {
+            let enable_ib2 = !x2 && *GMEM_IB2_ENABLED.get_or_init(|| {
                 std::env::var("NM_V2_DISABLE_GMEM_IB2").as_deref() != Ok("1")
             });
             let mut lrz_guard = d.lrz_tracker.lock().ok();

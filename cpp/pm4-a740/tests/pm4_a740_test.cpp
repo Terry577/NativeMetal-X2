@@ -7925,6 +7925,8 @@ void test_vfd_dest_cntl_shader_compmask() {
 }
 
 void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
+    const char *off = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+    const bool fast_sync = !off || !*off || *off == '0';
     struct TraceOp {
         uint32_t opcode;
         uint32_t event;
@@ -7991,9 +7993,16 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
             assert(is_a750 ? (uche_cl >= 0 && uche_cl < wmw) : (uche_cl < 0));
             assert(wmw > ccu_cc && wmw > ccu_cd && wmw > res_cl);
             assert(wfi1 == wmw + 1);
-            assert(ccu_ic > wfi1 && ccu_id > wfi1 && uche_inv > wfi1);
-            assert(wfi2 > ccu_ic && wfi2 > ccu_id && wfi2 > uche_inv);
-            assert(wfi3 < 0 && "GMEM epilogue must use at most 2 WFIs (Mesa tu6_emit_flushes)");
+            if (fast_sync) {
+                assert(ccu_ic > ccu_cc && ccu_ic < wmw);
+                assert(ccu_id > ccu_cd && ccu_id < wmw);
+                assert(uche_inv > res_cl && uche_inv < wmw);
+                assert(wfi2 < 0);
+            } else {
+                assert(ccu_ic > wfi1 && ccu_id > wfi1 && uche_inv > wfi1);
+                assert(wfi2 > ccu_ic && wfi2 > ccu_id && wfi2 > uche_inv);
+                assert(wfi3 < 0 && "GMEM epilogue must use at most 2 WFIs (Mesa tu6_emit_flushes)");
+            }
         }
 
         // 2. Full barrier (flush + invalidate + clean_ccu): cleans -> WMW -> WFI#1 -> inv -> WFI#2.
@@ -8010,7 +8019,11 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
             const int wfi2 = find_op(ops, CP_WAIT_FOR_IDLE, wfi1 + 1);
             const int wfi3 = find_op(ops, CP_WAIT_FOR_IDLE, wfi2 + 1);
             assert(wmw > 0 && wfi1 == wmw + 1);
-            assert(uche_inv > wfi1 && wfi2 > uche_inv && wfi3 < 0);
+            if (fast_sync) {
+                assert(uche_inv >= 0 && uche_inv < wmw && wfi2 < 0);
+            } else {
+                assert(uche_inv > wfi1 && wfi2 > uche_inv && wfi3 < 0);
+            }
         }
 
         // 3. FB-fetch barrier: cleans -> WMW -> WFI#1 -> inv -> WFI#2 (2 WFIs even on A750).
@@ -8963,8 +8976,12 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
         assert(res_sds.word_count + 300u < res_legacy.word_count);
 
         // Count CP_SET_DRAW_STATE packets: 1 enable (group 0, deduplicated on 2nd bind!) +
-        // >= 4 disable_all_groups (static_init + pass_end + compute + blit)!
+        // Validate both the default disable dedup and the conservative mode.
+        const char *no_dedup = std::getenv("NATIVE_METAL_DISABLE_SDS_DEDUP");
+        const bool dedup = !no_dedup || !*no_dedup || *no_dedup == '0';
         uint32_t sds_enable_cnt = 0, sds_disable_all_cnt = 0;
+        uint32_t dispatch_count = 0, blit_count = 0;
+        bool sds_active = false;
         for (uint32_t i = 0; i < res_sds.word_count;) {
             uint32_t w = res_sds.words[i];
             uint32_t ty = (w >> 28u) & 0xFu;
@@ -8977,7 +8994,10 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
                     uint32_t d0 = res_sds.words[i + 1u];
                     if ((d0 & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) != 0u) {
                         ++sds_disable_all_cnt;
+                        sds_active = false;
                     } else {
+                        assert(sds_disable_all_cnt == 1u);
+                        sds_active = true;
                         assert((d0 & CP_SET_DRAW_STATE__0_COUNT__MASK) == sds_cnt);
                         assert((d0 & CP_SET_DRAW_STATE__0_DIRTY) != 0u);
                         assert((d0 & CP_SET_DRAW_STATE__0_GMEM) != 0u);
@@ -8988,14 +9008,28 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
                         assert(got_va == ress[3].gpu_addr.va);
                         ++sds_enable_cnt;
                     }
+                } else if (op == CP_EXEC_CS || op == CP_BLIT) {
+                    assert(!sds_active);
+                    if (op == CP_BLIT && !sds_enable_cnt) {
+                        assert(!dispatch_count); // A2D clear at pass begin.
+                    } else {
+                        assert(sds_enable_cnt == 1 && sds_disable_all_cnt >= 3);
+                        if (op == CP_EXEC_CS) ++dispatch_count;
+                        else ++blit_count;
+                    }
                 }
                 i += 1u + cnt;
             } else {
                 assert(false);
             }
         }
-        assert(sds_enable_cnt == 1u);
-        assert(sds_disable_all_cnt >= 4u);
+        assert(sds_enable_cnt == 1u && !sds_active);
+        assert(dispatch_count == 1 && blit_count == 1);
+        if (dedup) {
+            assert(sds_disable_all_cnt == 3u); // static init, pass end, compute
+        } else {
+            assert(sds_disable_all_cnt >= 4u); // also before blit
+        }
 
         // NM_PM4_EMIT_FLAG_NO_RELOC_TABLES: byte-identical PM4 words + segments, zero output reloc/bo_ref/fence arrays!
         cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
@@ -10192,6 +10226,10 @@ void test_gmem_scissor_union_clip_and_tile_culling() {
     // (which R6 demotes to SYSMEM on A740 pre-VSC); exercise those GMEM clip paths on A750.
     nm::pm4::IbLimits desk_a750 = desk;
     desk_a750.chip_id = NM_ADRENO750_CHIP_ID;
+    // A750 now prefers SYSMEM for these multi-tile loads by default.
+    // Verify that policy too, then opt into the original GMEM clip tests.
+    const auto default_a750 = desk_a750;
+    desk_a750.prefer_gmem_1x = true;
 
     auto run = [&](const Cfg &cfg, const nm::pm4::IbLimits &lim, NmA740GmemTilePlan &plan) {
         NmRenderPassBeginPayload rp{};
@@ -10260,6 +10298,11 @@ void test_gmem_scissor_union_clip_and_tile_culling() {
         Cfg cfg{};
         cfg.steps = {{Step::Scissor, 16u, 16u, 100u, 50u}, draw, {Step::Scissor, 2000u, 1500u, 300u, 200u}, draw};
         NmA740GmemTilePlan plan{};
+        const char *prefer = std::getenv("NATIVE_METAL_PREFER_GMEM_1X");
+        if (!prefer || !*prefer || *prefer == '0') {
+            const Scan normal = run(cfg, default_a750, plan);
+            assert(normal.tiles == 0u && normal.ops.empty());
+        }
         const Scan s = run(cfg, desk_a750, plan);
         expect_clip(s, plan, cfg, 16u, 16u, 2304u, 1700u);
     }
@@ -10981,30 +11024,39 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
         return ops;
     };
 
-    auto assert_a740_close_tail = [&](const uint32_t *words, uint32_t count) {
-        assert(count >= 10u);
-        const auto ops = decode_tail_ops(words + (count - 10u), 10u);
-        assert(ops.size() == 6u);
-        assert(ops[0].first == CP_EVENT_WRITE7 && ops[0].second == static_cast<uint32_t>(CCU_CLEAN_COLOR));
-        assert(ops[1].first == CP_EVENT_WRITE7 && ops[1].second == static_cast<uint32_t>(CCU_CLEAN_DEPTH));
-        assert(ops[2].first == CP_EVENT_WRITE7 && ops[2].second == static_cast<uint32_t>(CCU_RESOLVE_CLEAN));
-        assert(ops[3].first == CP_EVENT_WRITE7 && ops[3].second == static_cast<uint32_t>(CACHE_FLUSH7));
-        assert(ops[4].first == CP_WAIT_MEM_WRITES);
-        assert(ops[5].first == CP_WAIT_FOR_IDLE);
+    // The pinned A840 branch closes with clean-only and invalidates on
+    // entry, including on continuation IBs. Decode the whole stream rather
+    // than assuming a fixed tail offset which can land inside a payload.
+    auto assert_close_tail = [&](const uint32_t *words, uint32_t count, uint32_t clean) {
+        const auto ops = decode_tail_ops(words, count);
+        const char *off = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+        const bool strict = off && *off && *off != '0';
+        const size_t close_ops = strict ? 6u : 3u;
+        assert(ops.size() > close_ops);
+        size_t i = ops.size() - close_ops;
+        assert(ops[i - 1].first == CP_EXEC_CS);
+        if (strict) {
+            assert(ops[i].first == CP_EVENT_WRITE7 && ops[i].second == CCU_CLEAN_COLOR);
+            assert(ops[i + 1].first == CP_EVENT_WRITE7 && ops[i + 1].second == CCU_CLEAN_DEPTH);
+            assert(ops[i + 2].first == CP_EVENT_WRITE7 && ops[i + 2].second == CCU_RESOLVE_CLEAN);
+            i += 3;
+        }
+        assert(ops[i].first == CP_EVENT_WRITE7 && ops[i].second == clean);
+        assert(ops[i + 1].first == CP_WAIT_MEM_WRITES);
+        assert(ops[i + 2].first == CP_WAIT_FOR_IDLE);
+        bool inv = false, waited = false;
+        for (const auto &[op, event] : ops) {
+            if (op == CP_EXEC_CS) break;
+            if (op == CP_EVENT_WRITE7 && event == CACHE_INVALIDATE7) inv = true;
+            if (inv && op == CP_WAIT_FOR_IDLE) waited = true;
+        }
+        assert(inv && waited);
     };
-
+    auto assert_a740_close_tail = [&](const uint32_t *words, uint32_t count) {
+        assert_close_tail(words, count, CACHE_FLUSH7);
+    };
     auto assert_a750_close_tail = [&](const uint32_t *words, uint32_t count) {
-        assert(count >= 13u);
-        const auto ops = decode_tail_ops(words + (count - 13u), 13u);
-        assert(ops.size() == 8u);
-        assert(ops[0].first == CP_EVENT_WRITE7 && ops[0].second == static_cast<uint32_t>(CCU_CLEAN_COLOR));
-        assert(ops[1].first == CP_EVENT_WRITE7 && ops[1].second == static_cast<uint32_t>(CCU_CLEAN_DEPTH));
-        assert(ops[2].first == CP_EVENT_WRITE7 && ops[2].second == static_cast<uint32_t>(CCU_RESOLVE_CLEAN));
-        assert(ops[3].first == CP_EVENT_WRITE7 && ops[3].second == static_cast<uint32_t>(CACHE_CLEAN));
-        assert(ops[4].first == CP_WAIT_MEM_WRITES);
-        assert(ops[5].first == CP_WAIT_FOR_IDLE);
-        assert(ops[6].first == CP_EVENT_WRITE7 && ops[6].second == static_cast<uint32_t>(CACHE_INVALIDATE7));
-        assert(ops[7].first == CP_WAIT_FOR_IDLE);
+        assert_close_tail(words, count, CACHE_CLEAN);
     };
 
     // 1. Single-segment and auto-split IB1 segments emit full CCU+blit+UCHE clean on close (A740 & A750),
@@ -11698,6 +11750,13 @@ void test_bc1_to_bc7_descriptors_layout_and_blits() {
             assert(saw_size);
             nm_pm4_a740_result_free(&res);
 
+            const auto saved_size = ress[1].gpu_addr.size_bytes;
+            ress[1].gpu_addr.size_bytes = 16320u * 60u - 1;
+            auto b_short = build_batch(as_gen, {c}, ress, {}, {}, {});
+            assert(nm_pm4_a740_emit_batch(b_short.data(), b_short.size(), as_gen, nullptr, &res) ==
+                   NM_EMIT_ERR_BOUNDS_OVERFLOW);
+            ress[1].gpu_addr.size_bytes = saved_size;
+
             // BC1 (8B) -> BC7 (16B) mismatch MUST reject.
             c.inline_args[4] = static_cast<uint64_t>(NM_FMT_BC1_RGBA) |
                                (static_cast<uint64_t>(NM_FMT_BC7_RGBA_UNORM) << 16u);
@@ -12182,7 +12241,12 @@ void test_r1c_a2d_blit_regs_and_gmem_memoryless_ds_fb_fetch() {
         fill.inline_args[0] = ress[0].gpu_addr.va + 12ULL; // 52B head_misalign
         fill.inline_args[1] = 4096ULL + 128ULL + 52ULL + 20ULL; // 52B head + 2 A2D chunks + 20B tail
         fill.inline_args[2] = 0x55667788ULL;
-        auto b = build_batch(as_gen, {fill}, ress, {}, {}, {});
+        // As on upstream main, start with a dirty CCU line. A fresh
+        // segment permits elision of the first clean under FastSync.
+        auto pre_fill = fill;
+        pre_fill.inline_args[0] = ress[0].gpu_addr.va;
+        pre_fill.inline_args[1] = 1024;
+        auto b = build_batch(as_gen, {pre_fill, fill}, ress, {}, {}, {});
         NmPm4EmitConfig cfg{16384, 256, 1024, 128, NM_ADRENO740_CHIP_ID, 0u};
         NmPm4SegmentedResult res{};
         assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
@@ -12191,9 +12255,14 @@ void test_r1c_a2d_blit_regs_and_gmem_memoryless_ds_fb_fetch() {
         int first_clean, first_mw, first_blit, clean_after, last_mw;
         scan_a2d_blit_regs(res.words, res.word_count, all_ok, blits,
                            first_clean, first_mw, first_blit, clean_after, last_mw);
-        assert(blits == 2u && all_ok && "every A2D chunk must program TPL1/SP/GRAS_SRC regs before CP_BLIT");
+        assert(blits == 3u && all_ok && "every A2D chunk must program TPL1/SP/GRAS_SRC regs before CP_BLIT");
         assert(first_clean >= 0 && first_mw > first_clean &&
                "pre-head CCU clean must precede misaligned head CP_MEM_WRITE");
+        assert(first_clean > first_blit && last_mw > clean_after);
+        const uint32_t tail_start = static_cast<uint32_t>(first_mw) + 1u + (res.words[first_mw] & 0x7fffu);
+        scan_a2d_blit_regs(res.words + tail_start, res.word_count - tail_start, all_ok, blits,
+                           first_clean, first_mw, first_blit, clean_after, last_mw);
+        assert(blits == 2u && all_ok);
         assert(clean_after > first_blit && last_mw > clean_after &&
                "A2D CCU clean must precede tail CP_MEM_WRITE");
         nm_pm4_a740_result_free(&res);
@@ -13410,14 +13479,15 @@ void test_occlusion_queries() {
         return s;
     };
 
-    // (a) Zero overhead when visibilityResultBuffer is NOT used (both SYSMEM & GMEM, incl. A2C PSO stays EARLY_Z).
+    // (a) No visibility buffer means no OQ work. Test both depth policies.
+    for (bool a2c : {false, true})
     for (uint32_t mode : {NM_RENDER_MODE_SYSMEM, NM_RENDER_MODE_GMEM}) {
         std::vector<uint8_t> pay;
         const NmRenderPassBeginPayload rp = make_rp(mode, 256u, 256u);
         const uint32_t rp_off = 0u;
         pay.insert(pay.end(), reinterpret_cast<const uint8_t *>(&rp), reinterpret_cast<const uint8_t *>(&rp) + sizeof(rp));
         uint32_t pipe_off = 0u, pipe_sz = 0u;
-        append_pipe(pay, true /* a2c */, true /* sample_shading */, pipe_off, pipe_sz);
+        append_pipe(pay, a2c, true /* sample_shading */, pipe_off, pipe_sz);
 
         std::vector<NmCommandRecord> cmds;
         NmCommandRecord bp{};
@@ -13466,12 +13536,14 @@ void test_occlusion_queries() {
         const Pm4Stats st = scan_res(r_with_cfg);
         assert(st.sample_cntl_writes == 0u && st.zpass_begin == 0u && st.zpass_end == 0u);
         assert(st.mem_write_zero_scratch == 0u && st.m2m_1src == 0u && st.cond_write5 == 0u);
-        // Non-OQ A2C/SampleShading PSO MUST stay A6XX_EARLY_Z (no non-OQ perf degradation).
+        // PR #69 forces late Z for alpha-to-coverage to prevent discards
+        // from updating depth. Without A2C a non-OQ PSO stays in early Z.
         bool saw_late_z = false;
         for (uint32_t zv : st.depth_plane_zmodes) {
             if ((zv & A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE__MASK) == A6XX_LATE_Z) saw_late_z = true;
         }
-        assert(!saw_late_z);
+        assert(!st.depth_plane_zmodes.empty());
+        assert(saw_late_z == a2c);
         nm_pm4_a740_result_free(&r_none);
         nm_pm4_a740_result_free(&r_with_cfg);
     }
@@ -13699,7 +13771,23 @@ void test_occlusion_queries() {
     std::printf("PASS: test_occlusion_queries (ZeroOverhead/Counting/Boolean/Reset/Accumulate/GmemMultiBin/Reuse/AutoClose/Negatives)\n");
 }
 
+#include "x2_85_cases.hpp"
+
 int main(int argc, char **argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--x2-85-registers") == 0) {
+        using namespace nm::pm4::x2;
+        for (uint32_t reg = 0; reg < 0x10000; ++reg) {
+            uint32_t value = 0;
+            for (const auto &rule : regs::rules)
+                if (reg >= rule.first && reg <= rule.last) value = rule.value;
+            const bool cache = reg == 0x88e5 || (reg >= 0x9314 && reg <= 0x9319) ||
+                               (reg >= 0x9b16 && reg <= 0x9b18);
+            if (cache || regs::allowed(reg, value)) std::printf("%04x\n", reg);
+        }
+        return 0;
+    }
+    test_adreno_x2_85();
+    if (argc == 2 && std::strcmp(argv[1], "--x2-85") == 0) return 0;
     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
     const char *split_rd = (argc >= 3) ? argv[2] : nullptr;
     const char *rd_3d = (argc >= 4) ? argv[3] : nullptr;

@@ -34,6 +34,9 @@ struct IbLimits {
     uint64_t oq_scratch_va = 0ULL;
     uint32_t oq_scratch_bytes = 0u;
     NmResourceToken oq_scratch_token{};
+    // Per-stream counterpart to NATIVE_METAL_PREFER_GMEM_1X. Never bypasses
+    // physical or feature limits, e.g. Adreno X2-85 SYSMEM-only validation.
+    bool prefer_gmem_1x = false;
 };
 
 // Optional 64-byte POD compute shader reflection payload passed via
@@ -261,7 +264,7 @@ public:
     NmEmitStatus emit_context_reg_bunch_raw(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count);
 
     // Chip-aware RB_CCU_CACHE_CNTL and bin-size (GRAS_SC_BIN_CNTL / RB_CNTL / RB_RESOLVE_CNTL_3
-    // + A8XX TPL1/SP/RB_GMEM_DIMENSION) emitters so A840 uses exact A8XX bitfields & offsets.
+    // + A8XX TPL1/SP/RB_GMEM_DIMENSION) emitters so Gen8 uses exact A8XX bitfields & offsets.
     NmEmitStatus emit_ccu_cache_cntl(bool gmem);
     NmEmitStatus emit_bin_size_regs(uint32_t bin_w, uint32_t bin_h,
                                     enum a6xx_render_mode render_mode,
@@ -321,15 +324,17 @@ public:
     [[nodiscard]] bool hw_3d_init_emitted() const { return hw_3d_init_emitted_; }
     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
+    [[nodiscard]] bool is_gen8() const { return NM_IS_GEN8_CHIP_ID(limits_.chip_id); }
+    [[nodiscard]] bool is_x2_85() const { return NM_IS_ADRENO_X2_85_CHIP_ID(limits_.chip_id); }
     [[nodiscard]] bool is_a840() const { return NM_IS_ADRENO840_CHIP_ID(limits_.chip_id); }
     // Turnip emit_counter_barrier<CHIP> (PR #93 7abe7c47): WFI before CP reads a GPU counter
     // (CP_ALWAYS_ON_COUNTER) or ZPASS_DONE accumulators; A8XX also requires CP_BARRIER(1) (opcode 0x59).
     [[nodiscard]] uint32_t counter_barrier_dwords() const {
-        return is_a840() ? 3u : 1u;
+        return is_gen8() ? 3u : 1u;
     }
     NmEmitStatus emit_counter_barrier() {
         NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-        if (st == NM_EMIT_OK && is_a840()) {
+        if (st == NM_EMIT_OK && is_gen8()) {
             const uint32_t one = 1u;
             st = emit_pkt7(CP_BARRIER, &one, 1);
         }
@@ -356,10 +361,10 @@ private:
     static constexpr uint32_t kIb2AlignDwords = 16; // 64-byte alignment between IB1 & IB2 blocks
     static constexpr uint32_t kIb1PreambleDwordsA740 = 338;
     static constexpr uint32_t kIb1PreambleDwordsA750 = 386;
-    static constexpr uint32_t kIb1PreambleDwordsA840 = 468;
+    static constexpr uint32_t kIb1PreambleDwordsGen8 = 468;
     static constexpr uint32_t kStateRestoreReserveDwordsA740 = 434;
     static constexpr uint32_t kStateRestoreReserveDwordsA750 = 482;
-    static constexpr uint32_t kStateRestoreReserveDwordsA840 = 568;
+    static constexpr uint32_t kStateRestoreReserveDwordsGen8 = 568;
     [[nodiscard]] static uint64_t ib2_padded_dwords(uint64_t count) {
         return count == 0ULL ? 0ULL : ((count + (kIb2AlignDwords - 1ULL)) & ~uint64_t(kIb2AlignDwords - 1ULL));
     }
@@ -368,11 +373,11 @@ private:
         return ((ib1_dw + (kIb2AlignDwords - 1ULL)) & ~uint64_t(kIb2AlignDwords - 1ULL)) + ib2_padded_dw;
     }
     [[nodiscard]] uint32_t ib1_preamble_dwords() const {
-        if (is_a840()) return kIb1PreambleDwordsA840;
+        if (is_gen8()) return kIb1PreambleDwordsGen8;
         return is_a750() ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740;
     }
     [[nodiscard]] uint32_t state_restore_reserve_dwords() const {
-        if (is_a840()) return kStateRestoreReserveDwordsA840;
+        if (is_gen8()) return kStateRestoreReserveDwordsGen8;
         return is_a750() ? kStateRestoreReserveDwordsA750 : kStateRestoreReserveDwordsA740;
     }
 

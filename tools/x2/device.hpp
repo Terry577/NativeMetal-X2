@@ -6,15 +6,11 @@
 #include <dlfcn.h>
 #include <cstdio>
 #include <cstring>
-#include "../../objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h"
-
-@protocol X2Offscreen
-+ (id<MTLDevice>)newDeviceWithService:(io_service_t)port transportProfile:(uint32_t)profile;
-+ (BOOL)snapshot:(id<MTLDevice>)device counters:(NmV2TelemetrySnapshot *)counters;
-@end
+#include "../../objc/NativeAdrenoMetalV2/NativeMetalX285.h"
 
 // Use the bundle next to the harness. No system discovery or default-device fallback.
-static Class<X2Offscreen> loadX2() {
+#ifndef X2_TURNIP_REFERENCE
+static Class<NMAdrenoX285Offscreen> loadX2() {
     NSString *base = NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent;
     NSBundle *bundle = [NSBundle bundleWithPath:[base stringByAppendingPathComponent:@"NativeMetalX285.bundle"]];
     NSError *error = nil;
@@ -26,12 +22,16 @@ static Class<X2Offscreen> loadX2() {
     if (![NSStringFromClass(cls) isEqual:@"AdrenoX285MetalDevice"] ||
         ![cls respondsToSelector:@selector(newDeviceWithService:transportProfile:)] ||
         ![cls respondsToSelector:@selector(snapshot:counters:)] ||
+        ![cls respondsToSelector:@selector(unsupportedCalls)] ||
+        ![cls respondsToSelector:@selector(cpuBlitAttempts)] ||
         ![[NSBundle bundleForClass:cls].bundlePath isEqual:bundle.bundlePath]) return Nil;
     return cls;
 }
-static id<MTLDevice> openX2(Class<X2Offscreen> plugin, bool host) {
+static id<MTLDevice> openX2(Class<NMAdrenoX285Offscreen> plugin, bool host) {
     if (!plugin) return nil;
     setenv("NM_ADRENO_X2_85", "offscreen", 1);
+    setenv("NATIVE_METAL_FENCE_WAIT_TIMEOUT_MS", "5000", 1);
+    setenv("NATIVE_METAL_DISABLE_SEED_CACHE", "1", 1);
     if (!getenv("NATIVE_METAL_CACHE_DIR")) setenv("NATIVE_METAL_DISABLE_DISK_CACHE", "1", 1);
     io_service_t service = IO_OBJECT_NULL;
     if (host) {
@@ -56,7 +56,12 @@ static id<MTLDevice> openX2(Class<X2Offscreen> plugin, bool host) {
                 service = candidate;
             } else IOObjectRelease(candidate);
         }
+        const bool valid=IOIteratorIsValid(it);
         IOObjectRelease(it);
+        if (!valid) {
+            if (service) IOObjectRelease(service);
+            return nil;
+        }
     }
     if (!service) return nil;
     id<MTLDevice> dev = [plugin newDeviceWithService:service transportProfile:NM_V2_SURFACE];
@@ -67,3 +72,4 @@ static id<MTLDevice> openX2(Class<X2Offscreen> plugin, bool host) {
             dev.name.UTF8String,NSStringFromClass([dev class]).UTF8String);
     return dev;
 }
+#endif

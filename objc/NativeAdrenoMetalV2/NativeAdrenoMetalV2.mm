@@ -48,6 +48,9 @@
 #include <vector>
 
 #include "NativeMetalV2FFI.h"
+#if defined(NM_ADRENO_X2_85)
+#include "NativeMetalX285.h"
+#endif
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
@@ -1232,10 +1235,18 @@ static void nm_v2_note_error_once(const char *domain, NSInteger code, NSString *
     if (fresh) nm_v2_oslog_err("%s error %ld: %s", domain, (long)code, text);
 }
 
+#ifdef NM_ADRENO_X2_85
+static std::atomic<uint64_t> gX2Unsupported{0}, gX2CpuBlitAttempts{0};
+#define NM_COUNT_UNSUPPORTED() gX2Unsupported.fetch_add(1, std::memory_order_relaxed)
+#else
+#define NM_COUNT_UNSUPPORTED() ((void)0)
+#endif
+
 // Marks a Metal entry point the driver does not implement or only partly honours: the first call per
 // process and call site is logged, so the unified log shows which missing features clients reach.
 #define NM_V2_NOTE_UNSUPPORTED(detail)                                                               \
     do {                                                                                             \
+        NM_COUNT_UNSUPPORTED();                                                                      \
         static std::atomic<bool> sNmV2Noted{false};                                                  \
         if (!sNmV2Noted.exchange(true, std::memory_order_relaxed)) {                                 \
             nm_v2_oslog_err("unsupported: %s%s%s", __PRETTY_FUNCTION__, (detail)[0] ? " -- " : "", \
@@ -11351,9 +11362,7 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
 
 #if defined(NM_ADRENO_X2_85)
 // No MetalPluginClassName registration. Only the offscreen harness invokes this class.
-@interface AdrenoX285MetalDevice : NSObject
-+ (id<MTLDevice>)newDeviceWithService:(io_service_t)port transportProfile:(uint32_t)profile;
-+ (BOOL)snapshot:(id<MTLDevice>)device counters:(NmV2TelemetrySnapshot *)counters;
+@interface AdrenoX285MetalDevice : NSObject <NMAdrenoX285Offscreen>
 @end
 #else
 // Principal discovery shell (`MetalPluginClassName` in Info.plist).
@@ -22571,6 +22580,13 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                          writeShadowRoots:(NSArray<NMV2IoSurfaceShadowRoot *> *)writeShadowRoots
                                     block:(BOOL (^)(NMV2DeviceState *st, uint64_t selfLeaseId, NSError **outErr))block {
     if (!block) return YES;
+#ifdef NM_ADRENO_X2_85
+    gX2CpuBlitAttempts.fetch_add(1, std::memory_order_relaxed);
+    NMV2_LOCK(self) {
+        if (!_error) _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"X2-85 offscreen disallows CPU blits");
+    }
+    return NO;
+#endif
     BOOL needSeal = NO;
     NMV2_LOCK(self) {
         if (_status >= MTLCommandBufferStatusCommitted) return NO;
@@ -29093,6 +29109,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     NMV2DeviceState *constDevSt = needCsBindless
         ? (_cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device)) : nil;
     const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID ||
+                                       NM_IS_ADRENO_X2_85_CHIP_ID(constDevSt->_devInfo.chip_id) ||
                                        (nm_v2_a840_keep_bindless_const_reload() &&
                                         NM_IS_ADRENO840_CHIP_ID(constDevSt->_devInfo.chip_id)));
     const BOOL needConstsUpload = nm_v2_disable_bindless_skip() || pipelineJustChanged || (isA750 && needCsBindless);
@@ -31196,6 +31213,7 @@ static inline BOOL nm_v2_pack_tex_desc_fast(__unsafe_unretained NMV2Texture *tex
     const BOOL emittedBindless = needVsBindless || needFsBindless || tier2JustBound;
     NMV2DeviceState *constDevSt = emittedBindless ? nm_v2_state(_cmdBuf->_device) : nil;
     const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID ||
+                                       NM_IS_ADRENO_X2_85_CHIP_ID(constDevSt->_devInfo.chip_id) ||
                                        (nm_v2_a840_keep_bindless_const_reload() &&
                                         NM_IS_ADRENO840_CHIP_ID(constDevSt->_devInfo.chip_id)));
     if (pipelineJustChanged || (isA750 && emittedBindless)) {
@@ -33294,6 +33312,7 @@ static inline Class nm_v2_device_superclass(void) {
 
 - (NSUInteger)gpuCoreCount {
     NMV2DeviceState *st = nm_v2_state(self);
+    if (st && NM_IS_ADRENO_X2_85_CHIP_ID(st->_devInfo.chip_id)) return st->_devInfo.gpu_core_count;
     return (st && st->_devInfo.gpu_core_count) ? st->_devInfo.gpu_core_count : 8;
 }
 - (uint64_t)recommendedMaxWorkingSetSize {
@@ -33471,6 +33490,8 @@ static inline Class nm_v2_device_superclass(void) {
 }
 
 - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount {
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (st && NM_IS_ADRENO_X2_85_CHIP_ID(st->_devInfo.chip_id)) return sampleCount == 1;
     return sampleCount == 1 || sampleCount == 2 || sampleCount == 4;
 }
 
@@ -33933,6 +33954,14 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         nm_v2_log_nil_tex("newTextureWithDescriptor:", "invalid_dev_or_desc", desc, 0, 0);
         return nil;
     }
+    if (NM_IS_ADRENO_X2_85_CHIP_ID(st->_devInfo.chip_id) &&
+        (desc.textureType != MTLTextureType2D || desc.sampleCount != 1 ||
+         desc.arrayLength != 1 || desc.mipmapLevelCount != 1 || desc.depth != 1 ||
+         desc.storageMode == MTLStorageModeMemoryless ||
+         (desc.pixelFormat != MTLPixelFormatRGBA8Unorm && desc.pixelFormat != MTLPixelFormatBGRA8Unorm))) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:", "unsupported_x2_85_texture", desc, 0, NM_V2_ERR_UNSUPPORTED);
+        return nil;
+    }
     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) {
         nm_v2_log_nil_tex("newTextureWithDescriptor:", "unsupported_sample_count", desc, 0, 0);
@@ -34066,7 +34095,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         (sA840UiNoColorUbwcTex || (sIsWsTex && isCsOnlyColor));
     NmA740Ubwc4Layout ubwc{};
     const BOOL ubwcEligible =
-        !sDisableUbwc &&
+        !NM_IS_ADRENO_X2_85_CHIP_ID(st->_devInfo.chip_id) && !sDisableUbwc &&
         !(isA840 && sDisableA840UbwcTex) &&
         !skipA840ColorUbwc &&
         is2dOrMsaa &&
@@ -36141,6 +36170,9 @@ static NSData *nm_v2_mtlcompiler_codegen(uint32_t reqType,
                 }
             }
         }
+#if defined(NM_V2_HOST_TEST)
+        if (!library && getenv("NM_V2_HOST_LOCAL_COMPILER")) return;
+#endif
         if (!library && access((std::string(kFramework) + "/Versions/Current/MTLCompiler").c_str(), R_OK) == 0) {
             path = std::string(kFramework) + "/Versions/Current/MTLCompiler";
             library = dlopen(path.c_str(), RTLD_NOW);
@@ -36650,6 +36682,17 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
             return nil;
         }
     }
+#if defined(NM_V2_HOST_TEST) || defined(NM_ADRENO_X2_85)
+#ifdef NM_ADRENO_X2_85
+    constexpr bool localOnly = true;
+#else
+    const bool localOnly = getenv("NM_V2_HOST_LOCAL_COMPILER") != nullptr;
+#endif
+    if (localOnly) {
+        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"In-process MSL compiler required");
+        return nil;
+    }
+#endif
     // Fallback to _MTLDevice XPC only if MTLCompiler.framework could not be loaded in-process.
     Class superCls = nm_v2_device_superclass();
     if (!superCls || !class_respondsToSelector(superCls, @selector(newLibraryWithSource:options:error:))) {
@@ -38972,7 +39015,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const char *env = getenv("NM_DISABLE_SDS");
         sDisableSds = (env != nullptr && env[0] == '1');
     });
-    if (!sDisableSds) {
+    if (!sDisableSds && !NM_IS_ADRENO_X2_85_CHIP_ID(st->_devInfo.chip_id)) {
         uint32_t sdsWords[512];
         uint32_t sdsWritten = 0u;
         if (nm_v2_compile_pso_draw_state(
@@ -39882,6 +39925,8 @@ static void nm_v2_start_gpu_scanout_thread(io_service_t port, id<MTLDevice> devi
 
 #if defined(NM_ADRENO_X2_85)
 @implementation AdrenoX285MetalDevice
++ (uint64_t)cpuBlitAttempts { return gX2CpuBlitAttempts.load(std::memory_order_relaxed); }
++ (uint64_t)unsupportedCalls { return gX2Unsupported.load(std::memory_order_relaxed); }
 + (id<MTLDevice>)newDeviceWithService:(io_service_t)port transportProfile:(uint32_t)profile {
     if (!port || !getprogname() || !strcmp(getprogname(), "WindowServer")) return nil;
     const char *enable = getenv("NM_ADRENO_X2_85");
@@ -39896,7 +39941,7 @@ static void nm_v2_start_gpu_scanout_thread(io_service_t port, id<MTLDevice> devi
     if (result != NM_AIR_OK || target.chip_id != state->_devInfo.chip_id ||
         target.mesa_chip_id != 0xffff44070031ULL || target.gen != 8 ||
         target.num_ccu != 6 || target.num_slices != 3) return nil;
-    fprintf(stderr,"[X2-85] hardware_id=unavailable kernel=%#x mesa=%#llx name=%s "
+    fprintf(stderr,"[X2-85] hardware_id=unavailable chip_id_source=service kernel=%#x mesa=%#llx name=%s "
                    "gen=%u ccu=%u slices=%u gmem=%#x va_start=%#llx\n",
             target.chip_id, (unsigned long long)target.mesa_chip_id,
             target.mesa_name, target.gen, target.num_ccu, target.num_slices,

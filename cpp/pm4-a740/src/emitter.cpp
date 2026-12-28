@@ -4,6 +4,8 @@
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/pm4_a740_cabi.h"
 #include "pm4_a740/ubwc_a740.h"
+#include "pm4_a740/x2_capture.hpp"
+#include "pm4_a740/x2_validate.hpp"
 
 #include <atomic>
 #include <bit>
@@ -188,7 +190,7 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
     if (fb_fetch_mask == 0u || rp.color_count == 0u) {
         return false;
     }
-    const bool is_a840 = NM_IS_ADRENO840_CHIP_ID(chip_id);
+    const bool gen8 = NM_IS_GEN8_CHIP_ID(chip_id);
     uint32_t num_tex = 0u;
     for (uint32_t i = 0u; i < 8u; ++i) {
         if ((fb_fetch_mask & (1u << i)) != 0u) {
@@ -228,13 +230,13 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
                 g_pm4_last_tag = "fb_gmem_pitch";
                 return false;
             }
-            tp.gpu_va = is_a840
+            tp.gpu_va = gen8
                 ? static_cast<uint64_t>(gmem_plan->color_gmem_offset[i])
                 : (NM_ADRENO740_GMEM_BASE + static_cast<uint64_t>(gmem_plan->color_gmem_offset[i]));
             // Note: on A8XX, gmem_offset can be 0 for attachment 0; pack with a temporary aligned
             // non-zero VA and restore DW0/DW1 to 0 below if needed.
-            const bool a840_zero_gmem_off = is_a840 && (tp.gpu_va == 0ULL);
-            if (a840_zero_gmem_off) {
+            const bool gen8_zero_gmem_off = gen8 && (tp.gpu_va == 0ULL);
+            if (gen8_zero_gmem_off) {
                 tp.gpu_va = 0x1000ULL;
             }
             tp.width = rp.render_width;
@@ -251,8 +253,8 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
             if (nm_pm4_pack_texture_descriptor(chip_id, &tp, dst) != NM_EMIT_OK) {
                 return false;
             }
-            if (is_a840) {
-                if (a840_zero_gmem_off) {
+            if (gen8) {
+                if (gen8_zero_gmem_off) {
                     dst[0] = 0u;
                     dst[1] &= ~0x1FFFFu;
                 }
@@ -292,7 +294,7 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
             return false;
         }
         if (gmem_plan) {
-            if ((chip_id & 0xffffff00u) == 0x44050a00u) {
+            if (gen8) {
                 // Adreno 840 (A8XX descriptor layout): DW4[1:0]=TILE_MODE, DW3[9:8]=SWAP,
                 // DW3[7:0]=FMT, DW7=ARRAY_PITCH.
                 dst[4] = (dst[4] & ~3u) | (static_cast<uint32_t>(TILE6_2) & 3u);
@@ -751,6 +753,8 @@ void append_rd_section(std::vector<uint8_t> &out, uint32_t type, const void *dat
 static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t batch_len,
                                             uint64_t expected_as_generation, const IbLimits &limits,
                                             int verify_checksum, SegmentedBatch &out) {
+    const bool x2_85 = NM_IS_ADRENO_X2_85_CHIP_ID(limits.chip_id);
+    if (x2_85) emit_fail_reset();
     NmEmitStatus st = nm_command_batch_validate_opts(batch_bytes, batch_len, expected_as_generation,
                                                      verify_checksum);
     if (st != NM_EMIT_OK) {
@@ -788,6 +792,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     const NmFenceDependency *fences =
         make_aligned_view.template operator()<NmFenceDependency>(
             batch_bytes, hdr.fences_offset, hdr.fence_count, hdr.fences_bytes, fences_storage);
+
+    if (!NM_IS_SUPPORTED_ADRENO_CHIP_ID(limits.chip_id))
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    if (x2_85) {
+        g_pm4_last_tag = "x2_resources";
+        st = x2::check_resources({resources, hdr.resource_count});
+        if (st != NM_EMIT_OK) return st;
+    }
 
     // Flat CSR index for relocs grouped by command_index (eliminates N per-command heap vectors).
     struct RelocSpan {
@@ -1314,6 +1326,21 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (c.payload_bytes >= off_ext2 + sizeof(NmRenderPipelineExt2Payload)) {
                     std::memcpy(&ext2, cur_pipe_ptr + off_ext2, sizeof(ext2));
                     ext2_ptr = &ext2;
+                }
+                if (x2_85 && mrt_ext_ptr) {
+                    if (mrt_ext.mrt_count > 8) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                    for (uint32_t i = 0; i < mrt_ext.mrt_count; ++i) {
+                        const auto format = mrt_ext.mrts[i].pixel_format;
+                        if (format != NM_FMT_NONE && !x2::color(format))
+                            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                    }
+                }
+                if (x2_85 && ext2_ptr) {
+                    if ((ext2.vs_pvtmem_va && !x2::contains({resources, hdr.resource_count},
+                            ext2.vs_pvtmem_va, ext2.vs_pvtmem_total_size)) ||
+                        (ext2.fs_pvtmem_va && !x2::contains({resources, hdr.resource_count},
+                            ext2.fs_pvtmem_va, ext2.fs_pvtmem_total_size)))
+                        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
                 }
                 // A pipeline colour output whose attachment the pass leaves nil: drop its writes (format NONE turns the
                 // MRT's output mask, component enable and SP output register off), and emit the pipeline inline instead of
@@ -2226,6 +2253,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         g_pm4_last_ci = ci;
         g_pm4_last_op = cmd.opcode;
         g_pm4_last_tag = "cmd";
+        if (x2_85) {
+            emit_set_current_command(ci, cmd.opcode);
+            st = x2::check_command(cmd, batch_bytes + hdr.payload_offset,
+                                   {resources, hdr.resource_count});
+            if (st != NM_EMIT_OK) return st;
+        }
         if (gmem_ccu_active && cmd.opcode != NM_CMD_BEGIN_PASS) {
             st = ensure_sysmem_ccu_mode();
             if (st != NM_EMIT_OK) return st;
@@ -2637,7 +2670,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             const char *e = getenv("NATIVE_METAL_PREFER_SYSMEM_1X");
                             return e && e[0] != '\0' && e[0] != '0';
                         }();
-                        if (!sPreferGmemTiled1xEarly &&
+                        if (!limits.prefer_gmem_1x && !sPreferGmemTiled1xEarly &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                             !raster_order_feedback &&
                             can_fallback_to_sysmem(rp)) {
@@ -3277,7 +3310,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // exact Metal default state resets at every seam, and strict IB budget guard
                         // so fusion NEVER forces a GMEM -> Sysmem downgrade!
                         const uint32_t preamble_guard_dw =
-                            NM_IS_ADRENO840_CHIP_ID(limits.chip_id)
+                            NM_IS_GEN8_CHIP_ID(limits.chip_id)
                                 ? 472u
                                 : ((limits.chip_id == NM_ADRENO750_CHIP_ID) ? 392u : 344u);
                         const uint32_t eff_dw_limit =
@@ -4114,7 +4147,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         }();
                         bool all_persistent_tiled63_1x = false;
                         bool vsc_promoted_tiled63 = false;
-                        if (!sPreferGmemTiled1x &&
+                        if (!limits.prefer_gmem_1x && !sPreferGmemTiled1x &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                             !is_fb_fetch_pass) {
                             bool any_att = false;
@@ -4174,7 +4207,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         bool post_has_transient_ds_backed = false;
                         bool post_has_memoryless_ds = false;
                         bool post_has_transient_att = false;
-                        if (!sPreferGmemTiled1x && (rp.sample_count ? rp.sample_count : 1u) == 1u && !is_fb_fetch_pass) {
+                        if (!limits.prefer_gmem_1x && !sPreferGmemTiled1x && (rp.sample_count ? rp.sample_count : 1u) == 1u && !is_fb_fetch_pass) {
                             for (uint32_t k = 0; k < rp.color_count; ++k) {
                                 const auto &att = rp.colors[k];
                                 if (att.pixel_format == NM_FMT_NONE) continue;
@@ -4210,14 +4243,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             }
                         }
                         const bool post_heavy_3d_transient_ds =
-                            !sPreferGmemTiled1x && (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+                            !limits.prefer_gmem_1x && !sPreferGmemTiled1x && (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                             !is_fb_fetch_pass && (gmem_active_tiles > 4u) &&
                             post_any_persistent_color && !post_has_transient_color &&
                             post_has_transient_ds_backed && !post_has_memoryless_ds &&
                             (pass_draw_count >= 32u);
                         const bool a740_high_tile_color_demote =
                             limits.chip_id == NM_ADRENO740_CHIP_ID &&
-                            !sPreferGmemTiled1x &&
+                            !limits.prefer_gmem_1x && !sPreferGmemTiled1x &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                             !is_fb_fetch_pass &&
                             (gmem_active_tiles > 4u) &&
@@ -4227,7 +4260,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             !post_has_memoryless_ds;
                         const bool base_high_tile_demote =
                             all_persistent_tiled63_1x ||
-                            (!sPreferGmemTiled1x && !vsc_eligible_base &&
+                            (!limits.prefer_gmem_1x && !sPreferGmemTiled1x && !vsc_eligible_base &&
                              (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                              !is_fb_fetch_pass && (gmem_active_tiles > 4u) &&
                              post_any_persistent_color && !post_has_transient_att &&
@@ -5418,8 +5451,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     st = writer.emit_reg64(bl_desc, 0);
                     if (st != NM_EMIT_OK) return st;
 
-                    if (writer.is_a840()) {
-                        if (a840_keep_bindless_const_reload()) {
+                    if (writer.is_gen8()) {
+                        if (writer.is_x2_85() || a840_keep_bindless_const_reload()) {
                             st = writer.emit_reg32_raw(SP_UPDATE_CNTL(A8XX, .dword = 0u));
                         }
                     } else {
@@ -5698,8 +5731,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                            });
                     st = writer.emit_reg64(bl_desc, 0);
                     if (st != NM_EMIT_OK) return st;
-                    if (writer.is_a840()) {
-                        if (a840_keep_bindless_const_reload()) {
+                    if (writer.is_gen8()) {
+                        if (writer.is_x2_85() || a840_keep_bindless_const_reload()) {
                             st = writer.emit_reg32_raw(SP_UPDATE_CNTL(A8XX, .dword = 0u));
                         }
                     } else {
@@ -7066,6 +7099,36 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     (src_stride & 0x3Fu) != 0 || (dst_stride & 0x3Fu) != 0) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
                 }
+                // Match the buffer/texture path and the original whole-texture
+                // copy contract. A linear compressed block is one raw integer
+                // texel. Never reinterpret region offsets or tiled storage here.
+                uint32_t bw, bh, dst_bw, dst_bh;
+                const auto src_alias = bc_raw_copy_alias_format(src_fmt, bw, bh);
+                const auto dst_alias = bc_raw_copy_alias_format(dst_fmt, dst_bw, dst_bh);
+                if (src_alias != NM_FMT_NONE || dst_alias != NM_FMT_NONE) {
+                    if (src_alias != dst_alias || bw != dst_bw || bh != dst_bh ||
+                        cmd.payload_bytes || src_layout != NM_LAYOUT_LINEAR || dst_layout != NM_LAYOUT_LINEAR)
+                        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                    copy_w = 1u + (copy_w - 1u) / bw;
+                    copy_h = 1u + (copy_h - 1u) / bh;
+                    const uint64_t row = uint64_t{copy_w} * pixel_format_bpp(src_alias);
+                    if (!row || row > src_stride || row > dst_stride || copy_w > 16384 || copy_h > 16384)
+                        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+                    const auto fits = [&](uint64_t va, uint32_t stride) {
+                        const uint64_t need = uint64_t{copy_h - 1u} * stride + row;
+                        for (uint32_t i = 0; i < hdr.resource_count; ++i) {
+                            const auto &addr = resources[i].gpu_addr;
+                            if (addr.va == va && addr.size_bytes >= need) return true;
+                        }
+                        return false;
+                    };
+                    if (!fits(src_va, src_stride) || !fits(dst_va, dst_stride))
+                        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+                    src_surf_w = dst_surf_w = copy_w;
+                    src_surf_h = dst_surf_h = copy_h;
+                    src_fmt = src_alias;
+                    dst_fmt = dst_alias;
+                }
                 enum a3xx_color_swap src_swap{}, dst_swap{};
                 enum a6xx_2d_ifmt src_ifmt{}, dst_ifmt{};
                 bool src_srgb = false, dst_srgb = false;
@@ -7547,12 +7610,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (dst_va == 0 || (dst_va & 7u) != 0) {
                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
                 }
-                const uint32_t ts_cb_dw = writer.is_a840() ? writer.counter_barrier_dwords() : 0u;
+                const uint32_t ts_cb_dw = writer.is_gen8() ? writer.counter_barrier_dwords() : 0u;
                 st = writer.ensure_budget(6u + ts_cb_dw, n_bos + 1, n_relocs, 0);
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;
-                if (writer.is_a840()) {
+                if (writer.is_gen8()) {
                     st = writer.emit_counter_barrier();
                     if (st != NM_EMIT_OK) return st;
                 }
@@ -7670,7 +7733,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 writer.set_diag_barrier_tag(2u);
                 st = writer.emit_a740_barrier(true, true, true);
                 if (st != NM_EMIT_OK) return st;
-                if (!writer.is_a840()) {
+                if (!writer.is_gen8()) {
                     st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
                     if (st != NM_EMIT_OK) return st;
                 }
@@ -7700,6 +7763,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         if (st != NM_EMIT_OK) return st;
     }
     st = writer.finish(out);
+    if (st == NM_EMIT_OK && x2_85) {
+        g_pm4_last_tag = "x2_ib_validation";
+        x2::PacketLocation location{};
+        st = x2::check_batch(out, {resources, hdr.resource_count}, &location);
+        if (st != NM_EMIT_OK) {
+            std::snprintf(g_pm4_err_detail, sizeof(g_pm4_err_detail),
+                          "tag=%s ib=%u dword=%u header=%08x", g_pm4_last_tag,
+                          location.ib, location.word, location.header);
+        } else {
+            g_pm4_last_tag = "x2_capture";
+            st = x2::capture(batch_bytes, batch_len, hdr, limits, out);
+        }
+    }
     if (st == NM_EMIT_OK) {
         if (batch_gmem_emitted > 0ULL) {
             g_pm4_gmem_emitted.fetch_add(batch_gmem_emitted, std::memory_order_relaxed);
@@ -7956,7 +8032,8 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
         NmEmitStatus st = nm::pm4::emit_command_batch_opts(
             batch_bytes, batch_len, expected_as_generation, limits, verify_checksum, batch);
         if (st != NM_EMIT_OK) {
-            if (g_pm4_has_rp) {
+            // Preserve the exact packet location from the final IB validator.
+            if (!g_pm4_err_detail[0] && g_pm4_has_rp) {
                 const auto &r = g_pm4_last_rp;
                 std::snprintf(g_pm4_err_detail, sizeof(g_pm4_err_detail),
                     "ci=%u op=%u tag=%s rp=%ux%u s=%u mode=%u res=%u c=%u(fmt=%u,lay=%u,ld=%u,st=%u,str=%u) ds=%u(fmt=%u,lay=%u,ld=%u)",
@@ -7966,9 +8043,15 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
                     r.colors[0].load_action, r.colors[0].store_action, r.colors[0].stride_bytes,
                     r.has_depth_stencil, r.depth_stencil.pixel_format, r.depth_stencil.layout,
                     r.depth_stencil.load_action);
-            } else {
+            } else if (!g_pm4_err_detail[0]) {
                 std::snprintf(g_pm4_err_detail, sizeof(g_pm4_err_detail),
                     "ci=%u op=%u tag=%s no_rp", g_pm4_last_ci, g_pm4_last_op, g_pm4_last_tag);
+            }
+            if (NM_IS_ADRENO_X2_85_CHIP_ID(limits.chip_id) && nm::pm4::g_emit_fail_site.file) {
+                const auto &f = nm::pm4::g_emit_fail_site;
+                const auto used = std::strlen(g_pm4_err_detail);
+                std::snprintf(g_pm4_err_detail + used, sizeof(g_pm4_err_detail) - used,
+                              " at %s:%d", f.file, f.line);
             }
             trim_tls_emit_batch(batch);
             return st;
@@ -8155,6 +8238,8 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_for_chip(
         lim.emit_ib1_preamble = false;
         lim.max_dwords_per_ib = 1024u;
         if (chip_id != 0u) lim.chip_id = chip_id;
+        if (!NM_IS_SUPPORTED_ADRENO_CHIP_ID(lim.chip_id))
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         nm::pm4::IbWriter w(lim);
         NmEmitStatus st = w.ensure_budget(512u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
         if (st != NM_EMIT_OK) return st;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "pm4_a740/ib_writer.hpp"
+#include "pm4_a740/gen8_cache.hpp"
 #include "native_metal/fence_contract.h"
 
 #include <algorithm>
@@ -205,7 +206,7 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
                 }
             }
             if (restored_any_bl) {
-                if (is_a840()) {
+                if (is_gen8()) {
                     st = emit_reg32_raw(SP_UPDATE_CNTL(A8XX, .dword = 0u));
                 } else {
                     st = emit_reg32(SP_UPDATE_CNTL(A7XX, .cs_bindless = 0xFFu));
@@ -484,7 +485,13 @@ NmEmitStatus IbWriter::emit_draw_state_group(uint32_t group_id, uint64_t va, uin
 }
 
 NmEmitStatus IbWriter::emit_disable_all_draw_states() {
-    if (!draw_states_active_) {
+    // Keep an explicit full-disable mode to compare against deduplicated
+    // streams when diagnosing a transition from render to compute or blit.
+    static const bool disable_dedup = [] {
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_SDS_DEDUP");
+        return e && e[0] && e[0] != '0';
+    }();
+    if (!draw_states_active_ && !disable_dedup) {
         return NM_EMIT_OK;
     }
     const uint32_t dis_ds[3] = {
@@ -575,8 +582,8 @@ void IbWriter::set_compute_bindless(uint32_t slot, uint64_t va, const NmResource
 namespace {
 
 // Translate Adreno 6xx/7xx context & A2D register offsets to Adreno 8xx (gen8_2_1 / Adreno 840)
-// offsets, generated directly from Mesa a6xx.xml.h. Only called when IbWriter::is_a840() is true.
-static constexpr uint16_t remap_a840_reg_slow(uint32_t reg) {
+// offsets, generated directly from Mesa a6xx.xml.h. Only called when IbWriter::is_gen8() is true.
+static constexpr uint16_t remap_gen8_reg_slow(uint32_t reg) {
     // Array register ranges moved on A8XX:
     if (reg >= 0x8010u && reg < 0x8010u + 16u * 6u) {
         return static_cast<uint16_t>(0x82d0u + (reg - 0x8010u)); // GRAS_CL_VIEWPORT[0..15]
@@ -727,47 +734,27 @@ static constexpr uint16_t remap_a840_reg_slow(uint32_t reg) {
     }
 }
 
-static constexpr uint32_t kA840LutBase = 0x8000u;
-static constexpr uint32_t kA840LutSize = 0x1c00u; // 0x8000..0x9BFF (14 KiB)
+static constexpr uint32_t kGen8LutBase = 0x8000u;
+static constexpr uint32_t kGen8LutSize = 0x1c00u; // 0x8000..0x9BFF (14 KiB)
 
-static constexpr std::array<uint16_t, kA840LutSize> make_a840_reg_lut() {
-    std::array<uint16_t, kA840LutSize> lut{};
-    for (uint32_t i = 0; i < kA840LutSize; ++i) {
-        lut[i] = remap_a840_reg_slow(kA840LutBase + i);
+static constexpr std::array<uint16_t, kGen8LutSize> make_gen8_reg_lut() {
+    std::array<uint16_t, kGen8LutSize> lut{};
+    for (uint32_t i = 0; i < kGen8LutSize; ++i) {
+        lut[i] = remap_gen8_reg_slow(kGen8LutBase + i);
     }
     return lut;
 }
 
-static const std::array<uint16_t, kA840LutSize> kA840RegLut = make_a840_reg_lut();
+static const std::array<uint16_t, kGen8LutSize> kGen8RegLut = make_gen8_reg_lut();
 
-static inline uint32_t remap_a840_reg(uint32_t reg) {
-    if (reg >= kA840LutBase && reg < kA840LutBase + kA840LutSize) {
-        return kA840RegLut[reg - kA840LutBase];
+static inline uint32_t remap_gen8_reg(uint32_t reg) {
+    if (reg >= kGen8LutBase && reg < kGen8LutBase + kGen8LutSize) {
+        return kGen8RegLut[reg - kGen8LutBase];
     }
     if (__builtin_expect(reg == 0xab20u, 0)) return 0xab09u;
     if (__builtin_expect(reg == 0xab21u, 0)) return 0xab07u;
     return reg;
 }
-
-// Adreno 840 (0x44050a31, 18 MiB GMEM, 6 CCUs, a8xx_gen2 + a8xx_vpc_cache_lg) GMEM cache layout
-// computed by Mesa fd6_calc_gmem_cache_offsets():
-static constexpr uint32_t kA840SysmemVpcBvPosSize   = 32u * 1024u;
-static constexpr uint32_t kA840SysmemVpcBvPosOffset = 0x11d0000u;
-static constexpr uint32_t kA840SysmemVpcAttrSize    = 128u * 1024u;
-static constexpr uint32_t kA840SysmemVpcAttrOffset  = 0x1110000u;
-static constexpr uint32_t kA840SysmemVpcPosSize     = 64u * 1024u;
-static constexpr uint32_t kA840SysmemVpcPosOffset   = 0x10b0000u;
-static constexpr uint32_t kA840SysmemColorCcuOffset = 0x0ff0000u;
-static constexpr uint32_t kA840SysmemDepthCcuOffset = 0x0ed0000u;
-
-static constexpr uint32_t kA840GmemVpcBvPosSize     = 32u * 1024u;
-static constexpr uint32_t kA840GmemVpcBvPosOffset   = 0x11d0000u;
-static constexpr uint32_t kA840GmemVpcAttrSize      = 48u * 1024u;
-static constexpr uint32_t kA840GmemVpcAttrOffset    = 0x1188000u;
-static constexpr uint32_t kA840GmemVpcPosSize       = 24u * 1024u;
-static constexpr uint32_t kA840GmemVpcPosOffset     = 0x1164000u;
-static constexpr uint32_t kA840GmemColorCcuOffset   = 0x114c000u;
-static constexpr uint32_t kA840GmemDepthCcuOffset   = 0x0fcc000u;
 
 } // namespace
 
@@ -833,20 +820,20 @@ NmEmitStatus IbWriter::emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t 
     if (reg == 0 || reg > 0xFFFFu || count == 0 || count >= 0x7Fu || !values) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    if (!is_a840()) {
+    if (!is_gen8()) {
         return emit_pkt4_raw(reg, values, count);
     }
     const uint32_t reg_end = reg + count;
-    if (reg_end <= kA840LutBase ||
-        (reg >= kA840LutBase + kA840LutSize && (reg_end <= 0xab20u || reg > 0xab21u))) {
+    if (reg_end <= kGen8LutBase ||
+        (reg >= kGen8LutBase + kGen8LutSize && (reg_end <= 0xab20u || reg > 0xab21u))) {
         return emit_pkt4_raw(reg, values, count);
     }
     // Remap each register in the run and coalesce contiguous A8XX runs into PKT4 packets.
     uint32_t i = 0;
     while (i < count) {
-        const uint32_t r0 = remap_a840_reg(reg + i);
+        const uint32_t r0 = remap_gen8_reg(reg + i);
         uint32_t run = 1;
-        while (i + run < count && remap_a840_reg(reg + i + run) == r0 + run) {
+        while (i + run < count && remap_gen8_reg(reg + i + run) == r0 + run) {
             ++run;
         }
         const NmEmitStatus st = emit_pkt4_raw(r0, values + i, run);
@@ -860,8 +847,8 @@ NmEmitStatus IbWriter::emit_reg32(struct fd_reg_pair reg) {
     if (reg.reg == 0 || reg.reg > 0xFFFFu) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    if (is_a840()) {
-        reg.reg = remap_a840_reg(reg.reg);
+    if (is_gen8()) {
+        reg.reg = remap_gen8_reg(reg.reg);
     }
     return emit_reg32_raw(reg);
 }
@@ -956,7 +943,7 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
                 break;
         }
     }
-    if (is_a840() && count >= 1u) {
+    if (is_gen8() && count >= 1u) {
         if (opcode == CP_SET_MARKER) {
             // A8XX_CP_SET_MARKER_0: USES_GMEM moved from bit 4 (0x10) to bit 7 (0x80).
             // Accept either bit as input so callers remain idempotent.
@@ -995,39 +982,40 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
     if (!reg_vals || count == 0 || count * 2 > 0x3FFFu) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    if (!is_a840()) {
+    if (!is_gen8()) {
         return emit_context_reg_bunch_raw(reg_vals, count);
     }
     if (count <= 64u) {
         std::pair<uint32_t, uint32_t> stack_remapped[64];
         for (size_t i = 0; i < count; ++i) {
-            stack_remapped[i] = {remap_a840_reg(reg_vals[i].first), reg_vals[i].second};
+            stack_remapped[i] = {remap_gen8_reg(reg_vals[i].first), reg_vals[i].second};
         }
         return emit_context_reg_bunch_raw(stack_remapped, count);
     }
     std::vector<std::pair<uint32_t, uint32_t>> remapped(count);
     for (size_t i = 0; i < count; ++i) {
-        remapped[i] = {remap_a840_reg(reg_vals[i].first), reg_vals[i].second};
+        remapped[i] = {remap_gen8_reg(reg_vals[i].first), reg_vals[i].second};
     }
     return emit_context_reg_bunch_raw(remapped.data(), remapped.size());
 }
 
 NmEmitStatus IbWriter::emit_ccu_cache_cntl(bool gmem) {
-    if (is_a840()) {
+    if (is_gen8()) {
+        const auto cache = gen8_cache(chip_id(), gmem);
         const auto ccu = gmem
             ? RB_CCU_CACHE_CNTL(
                   A8XX,
                   .depth_cache_size = CCU_CACHE_SIZE_FULL,
-                  .depth_offset = kA840GmemDepthCcuOffset,
+                  .depth_offset = cache.depth,
                   .color_cache_size = CCU_CACHE_SIZE_EIGHTH,
-                  .color_offset = kA840GmemColorCcuOffset,
+                  .color_offset = cache.color,
               )
             : RB_CCU_CACHE_CNTL(
                   A8XX,
                   .depth_cache_size = CCU_CACHE_SIZE_THREE_QUARTER,
-                  .depth_offset = kA840SysmemDepthCcuOffset,
+                  .depth_offset = cache.depth,
                   .color_cache_size = CCU_CACHE_SIZE_FULL,
-                  .color_offset = kA840SysmemColorCcuOffset,
+                  .color_offset = cache.color,
               );
         return emit_reg32_raw(ccu);
     }
@@ -1061,7 +1049,7 @@ NmEmitStatus IbWriter::emit_bin_size_regs(uint32_t bin_w, uint32_t bin_h,
                                           enum a6xx_render_mode render_mode,
                                           enum a6xx_buffers_location loc,
                                           enum a6xx_lrz_feedback_mask lrz_mask) {
-    if (is_a840()) {
+    if (is_gen8()) {
         const auto gras_bin = GRAS_SC_BIN_CNTL(
             A8XX,
             .binw = bin_w,
@@ -1171,7 +1159,7 @@ NmEmitStatus IbWriter::emit_event_signal_write(uint64_t event_va, uint64_t event
 }
 
 NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
-    if (fast_sync_disabled()) {
+    if (is_x2_85() || fast_sync_disabled()) {
         return emit_a740_barrier(true, true, true);
     }
     const uint64_t b_idx = g_fs_barriers.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -1283,7 +1271,7 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
         const char *e = getenv("NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    if (sDisableFastClearSync || fast_sync_disabled()) {
+    if (is_x2_85() || sDisableFastClearSync || fast_sync_disabled()) {
         if (ds_cleared) {
             const auto ev_z = CP_EVENT_WRITE7_0(
                 .event = CCU_CLEAN_DEPTH, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
@@ -1336,7 +1324,7 @@ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_c
 NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
                                             uint32_t src_stages, uint32_t dst_stages,
                                             uint32_t resource_hints) {
-    const bool fast_sync = !fast_sync_disabled();
+    const bool fast_sync = !is_x2_85() && !fast_sync_disabled();
     const uint8_t diag_tag = (diag_barrier_tag_ < 5u) ? diag_barrier_tag_ : 0u;
     diag_barrier_tag_ = 0u;
     const uint64_t b_idx = g_fs_barriers.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -1487,7 +1475,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         } scoped_guard(in_barrier_emit_);
         if (need_clean) {
             const auto ev0 = CP_EVENT_WRITE7_0(
-                .event = (is_a750() || is_a840()) ? CACHE_CLEAN : CACHE_FLUSH7,
+                .event = (is_a750() || is_gen8()) ? CACHE_CLEAN : CACHE_FLUSH7,
                 .write_src = EV_WRITE_USER_32B,
                 .write_dst = EV_DST_RAM,
             );
@@ -1502,7 +1490,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
             if (st != NM_EMIT_OK) return st;
             st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
             if (st != NM_EMIT_OK) return st;
-            if (is_a840()) {
+            if (is_gen8()) {
                 // Mesa tu_cmd_buffer.cc:6408-6413: A8XX requires explicit CP_WAIT_FOR_ME before
                 // CP PFP fetches the indirect dispatch/draw buffer after WFI.
                 st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
@@ -1569,7 +1557,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
 
     // Coalesce redundant back-to-back barriers when no GPU memory/draw/dispatch/blit work
     // has been emitted since the previous barrier satisfied the requested clean/invalidate phases.
-    const bool use_cache_clean = is_a750() || is_a840();
+    const bool use_cache_clean = is_a750() || is_gen8();
     const bool want_ccu_clean_color =
         eff_clean_ccu && has_dirty_ccu_color && !barrier_ccu_flushed_ &&
         (!fast_ccu ||
@@ -1762,7 +1750,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         if (st != NM_EMIT_OK) return st;
         st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
-        if (is_a840()) {
+        if (is_gen8()) {
             // Mesa tu_cmd_buffer.cc:6408-6413 & A840 golden log: A8XX removed implicit WFM
             // before CP indirect reads; follow final WFI with explicit CP_WAIT_FOR_ME.
             st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
@@ -1823,7 +1811,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         }
         NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
-        if (is_a840()) {
+        if (is_gen8()) {
             // Mesa tu_cmd_buffer.cc:6408-6413 & A840 golden log: A8XX removed implicit WFM
             // before CP indirect reads; follow final WFI with explicit CP_WAIT_FOR_ME.
             st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
@@ -1843,14 +1831,14 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         if (st != NM_EMIT_OK) return st;
         st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
-        if (is_a840()) {
+        if (is_gen8()) {
             st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
             if (st != NM_EMIT_OK) return st;
         }
         barrier_wfi_done_ = true;
         return NM_EMIT_OK;
     }
-    if (is_a840()) {
+    if (is_gen8()) {
         NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
     }
@@ -1876,7 +1864,7 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
     if (st != NM_EMIT_OK) return st;
     st = emit_ev(CCU_RESOLVE_CLEAN);
     if (st != NM_EMIT_OK) return st;
-    if (is_a750() || is_a840()) {
+    if (is_a750() || is_gen8()) {
         st = emit_ev(CACHE_CLEAN);
         if (st != NM_EMIT_OK) return st;
     }
@@ -1893,7 +1881,7 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
 
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
-    if (is_a840()) {
+    if (is_gen8()) {
         st = emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
     }
@@ -1993,7 +1981,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init(bool skip_a840_prologue_inv) {
         dirty_domains_ = 0u;
     }
 
-    if (is_a840()) {
+    if (is_gen8()) {
         // Mesa tu_cmd_buffer.cc:2475 (CHIP == A8XX): SP_UPDATE_CNTL has only per-stage state bits,
         // and A840 UMD emits zero non-context registers afterward, so one WFI before SP_UPDATE_CNTL
         // suffices without a second pipeline drain on every IB1.
@@ -2033,8 +2021,8 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init(bool skip_a840_prologue_inv) {
     //    On Adreno 840 (gen8+), non-context regs are programmed by KMD and blocked by CP_PROTECT
     //    from UMD IBs (Mesa tu_cmd_buffer.cc:2229,2283,2307).
     const bool a750 = is_a750();
-    const bool a840 = is_a840();
-    if (!a840) {
+    const bool gen8 = is_gen8();
+    if (!gen8) {
         const struct fd_reg_pair static_nonctx_pkt4[] = {
             RB_CCU_CNTL(
                 A7XX,
@@ -2093,10 +2081,10 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init(bool skip_a840_prologue_inv) {
         st = emit_pkt4(REG_A7XX_SP_UNKNOWN_0CE2, sp_0ce2_zero6, 6);
         if (st != NM_EMIT_OK) return st;
     } else {
-        // Adreno 840 (gen8_2_1) context magic registers (Mesa freedreno_devices.py
+        // Gen8 context magic registers (Mesa freedreno_devices.py
         // a8xx_base_raw_magic_regs & tu_cmd_buffer.cc:2369-2405). Emitted via _raw
         // because they are already in native A8XX register space.
-        const struct fd_reg_pair a840_magic[] = {
+        const struct fd_reg_pair gen8_magic[] = {
             SP_ALPHA_TEST_CNTL(A8XX, .dword = 0u),
             PC_HS_BUFFER_SIZE(A8XX, .dword = 0x20000u),
             PC_TF_BUFFER_SIZE(A8XX, .dword = 0x2000u),
@@ -2112,7 +2100,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init(bool skip_a840_prologue_inv) {
             A6XX_RB_UNKNOWN_881D(.dword = 0u),
             A6XX_RB_UNKNOWN_881E(.dword = 0u),
         };
-        for (const auto &r : a840_magic) {
+        for (const auto &r : gen8_magic) {
             st = emit_reg32_raw(r);
             if (st != NM_EMIT_OK) return st;
         }
@@ -2134,7 +2122,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init(bool skip_a840_prologue_inv) {
         if (st != NM_EMIT_OK) return st;
     }
 
-    if (!a840) {
+    if (!gen8) {
         // Mesa tu_cmd_buffer.cc:2387: TPL1_BICUBIC_WEIGHTS_TABLE (0xb608/0xb606) is A7XX-only
         // and falls inside CP_PROTECT (0xb600..0xd5ff) on Adreno 840.
         const uint32_t bicubic_weights[5] = {
@@ -2162,7 +2150,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init(bool skip_a840_prologue_inv) {
         A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL),
         A6XX_VFD_MODE_CNTL(.vertex = true, .instance = true),
         A6XX_VFD_RENDER_MODE(.render_mode = RENDERING_PASS),
-        a840
+        gen8
             ? TPL1_MODE_CNTL(
                   A8XX,
                   .isammode = ISAMMODE_GL,
@@ -2180,7 +2168,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init(bool skip_a840_prologue_inv) {
                   .nearestmipsnap = CLAMP_ROUND_TRUNCATE,
                   .destdatatypeoverride = true,
               ),
-        A6XX_TPL1_PS_ROTATION_CNTL(.dword = a840 ? 4u : 0u),
+        A6XX_TPL1_PS_ROTATION_CNTL(.dword = gen8 ? 4u : 0u),
         A6XX_TPL1_PS_SWIZZLE_CNTL(.dword = 0u),
         A6XX_RB_MODE_CNTL(.dword = 0x00000010u),
         GRAS_MODE_CNTL(A7XX, .dword = 0x2u),
@@ -2234,7 +2222,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init(bool skip_a840_prologue_inv) {
         st = emit_reg32(r);
         if (st != NM_EMIT_OK) return st;
     }
-    if (!a840) {
+    if (!gen8) {
         // On A8XX, 0x9317 is VPC_POS_BUF_GMEM_BASE (initialized below via emit_a750_vpc_attr_buf).
         st = emit_reg32(VPC_RAST_STREAM_CNTL_V2(A7XX, .dword = 0u));
         if (st != NM_EMIT_OK) return st;
@@ -2273,10 +2261,10 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init(bool skip_a840_prologue_inv) {
     st = emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_override_on, 1);
     if (st != NM_EMIT_OK) return st;
 
-    // On Adreno 750 (a7xx_gen3) and Adreno 840 (gen8_2_1), initialize Sysmem CCU + VPC
+    // On Adreno 750 (a7xx_gen3) and Gen8, initialize Sysmem CCU + VPC
     // attribute/position buffer registers on CP_SET_THREAD_BOTH before switching to BR-only
     // (Mesa tu_cmd_buffer.cc:711-788, 2501-2502).
-    if (a750 || a840) {
+    if (a750 || gen8) {
         st = emit_ccu_cache_cntl(false);
         if (st != NM_EMIT_OK) return st;
         st = emit_a750_vpc_attr_buf(false, true);
@@ -2296,7 +2284,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init(bool skip_a840_prologue_inv) {
 }
 
 NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threads) {
-    if (!is_a750() && !is_a840()) {
+    if (!is_a750() && !is_gen8()) {
         return NM_EMIT_OK;
     }
     NmEmitStatus st = NM_EMIT_OK;
@@ -2305,22 +2293,17 @@ NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threa
         st = emit_pkt7(CP_THREAD_CONTROL, &both_threads, 1);
         if (st != NM_EMIT_OK) return st;
     }
-    if (is_a840()) {
-        const uint32_t attr_sz  = gmem ? kA840GmemVpcAttrSize    : kA840SysmemVpcAttrSize;
-        const uint32_t attr_off = gmem ? kA840GmemVpcAttrOffset  : kA840SysmemVpcAttrOffset;
-        const uint32_t pos_sz   = gmem ? kA840GmemVpcPosSize     : kA840SysmemVpcPosSize;
-        const uint32_t pos_off  = gmem ? kA840GmemVpcPosOffset   : kA840SysmemVpcPosOffset;
-        const uint32_t bv_sz    = gmem ? kA840GmemVpcBvPosSize   : kA840SysmemVpcBvPosSize;
-        const uint32_t bv_off   = gmem ? kA840GmemVpcBvPosOffset : kA840SysmemVpcBvPosOffset;
-        const auto r_attr_sz   = VPC_ATTR_BUF_GMEM_SIZE(A8XX, .vpc_attr_buf_gmem_size = attr_sz);
-        const auto r_attr_base = VPC_ATTR_BUF_GMEM_BASE(A8XX, .vpc_attr_buf_gmem_base = attr_off);
-        const auto r_pc_attr   = PC_ATTR_BUF_GMEM_SIZE(A8XX, .pc_attr_buf_gmem_size = attr_sz);
-        const auto r_pos_sz    = VPC_POS_BUF_GMEM_SIZE(A8XX, .vpc_pos_buf_gmem_size = pos_sz);
-        const auto r_pos_base  = VPC_POS_BUF_GMEM_BASE(A8XX, .vpc_pos_buf_gmem_base = pos_off);
-        const auto r_pc_pos    = PC_POS_BUF_GMEM_SIZE(A8XX, .pc_pos_buf_gmem_size = pos_sz);
-        const auto r_bv_base   = VPC_BV_POS_BUF_GMEM_BASE(A8XX, .vpc_bv_pos_buf_gmem_base = bv_off);
-        const auto r_bv_sz     = VPC_BV_POS_BUF_GMEM_SIZE(A8XX, .vpc_bv_pos_buf_gmem_size = bv_sz);
-        const auto r_pc_bv     = PC_BV_POS_BUF_GMEM_SIZE(A8XX, .pc_bv_pos_buf_gmem_size = bv_sz);
+    if (is_gen8()) {
+        const auto cache = gen8_cache(chip_id(), gmem);
+        const auto r_attr_sz   = VPC_ATTR_BUF_GMEM_SIZE(A8XX, .vpc_attr_buf_gmem_size = cache.attr_size);
+        const auto r_attr_base = VPC_ATTR_BUF_GMEM_BASE(A8XX, .vpc_attr_buf_gmem_base = cache.attr);
+        const auto r_pc_attr   = PC_ATTR_BUF_GMEM_SIZE(A8XX, .pc_attr_buf_gmem_size = cache.attr_size);
+        const auto r_pos_sz    = VPC_POS_BUF_GMEM_SIZE(A8XX, .vpc_pos_buf_gmem_size = cache.pos_size);
+        const auto r_pos_base  = VPC_POS_BUF_GMEM_BASE(A8XX, .vpc_pos_buf_gmem_base = cache.pos);
+        const auto r_pc_pos    = PC_POS_BUF_GMEM_SIZE(A8XX, .pc_pos_buf_gmem_size = cache.pos_size);
+        const auto r_bv_base   = VPC_BV_POS_BUF_GMEM_BASE(A8XX, .vpc_bv_pos_buf_gmem_base = cache.bv);
+        const auto r_bv_sz     = VPC_BV_POS_BUF_GMEM_SIZE(A8XX, .vpc_bv_pos_buf_gmem_size = cache.bv_size);
+        const auto r_pc_bv     = PC_BV_POS_BUF_GMEM_SIZE(A8XX, .pc_bv_pos_buf_gmem_size = cache.bv_size);
         const std::pair<uint32_t, uint32_t> bunch[9] = {
             {r_attr_sz.reg, static_cast<uint32_t>(r_attr_sz.value)},
             {r_attr_base.reg, static_cast<uint32_t>(r_attr_base.value)},
@@ -2393,7 +2376,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
         .constant_demotion_enable = true,
         .isammode = ISAMMODE_GL,
     );
-    const auto sp_update = is_a840()
+    const auto sp_update = is_gen8()
         ? SP_UPDATE_CNTL(A8XX, .cs_state = true)
         : SP_UPDATE_CNTL(A7XX, .cs_state = true, .cs_uav = true);
     const auto cs_const_cfg = SP_CS_CONST_CONFIG(
@@ -2414,7 +2397,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
     );
     // Mesa tu_shader.cc:2010,2193: A8XX has supports_double_threadsize = false so compute
     // SP_CS_CNTL_0 / SP_CS_WGE_CNTL / SP_CS_WIE_CNTL_1 always use THREAD128.
-    const enum a6xx_threadsize cs_ts = is_a840() ? THREAD128 : ts;
+    const enum a6xx_threadsize cs_ts = is_gen8() ? THREAD128 : ts;
     const auto cs_cntl_0 = A6XX_SP_CS_CNTL_0(
         .threadmode = MULTI,
         .halfregfootprint = state.half_regs,
@@ -2455,8 +2438,8 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
         .threadsize = cs_ts,
         .workgrouprastorderzfirsten = state.wg_rast_z_first,
         // A840 dual-wave compute dispatch uses linear workgroup launch (wgtile=0) to avoid 2D tile stalls.
-        .wgtilewidth = is_a840() ? 0u : (state.wg_tile_width > 0 ? state.wg_tile_width : 4u),
-        .wgtileheight = is_a840() ? 0u : (state.wg_tile_height > 0 ? state.wg_tile_height : 4u),
+        .wgtilewidth = is_gen8() ? 0u : (state.wg_tile_width > 0 ? state.wg_tile_width : 4u),
+        .wgtileheight = is_gen8() ? 0u : (state.wg_tile_height > 0 ? state.wg_tile_height : 4u),
     );
     // #237.5 (Mesa tu_shader.cc:2227-2230): SP_CS_WIE_CNTL_0 targets shared GPRs (r48..r55 = 0xC0..0xDF)
     // or disabled sentinel r63.x (0xFC) — NEVER c[] driver-param offsets (e.g. 0x00/0x08), which would
@@ -2485,10 +2468,10 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
     );
     // Mesa tu_shader.cc:2225,2238 & golden 07_api_boundary__pid2909__sub5.txt:2997 (A-P0.4):
     // always emit SP_PS_WAVE_CNTL = THREAD64 and SP_CS_HYSTERESIS(0) alongside compute pipeline state.
-    const auto cs_hysteresis = is_a840()
+    const auto cs_hysteresis = is_gen8()
         ? SP_CS_HYSTERESIS(A8XX, .dword = 0)
         : SP_CS_HYSTERESIS(A7XX, .dword = 0);
-    const auto ps_wave_cs = is_a840()
+    const auto ps_wave_cs = is_gen8()
         ? SP_PS_WAVE_CNTL(A8XX, .varyings = false)
         : SP_PS_WAVE_CNTL(A7XX, .threadsize = THREAD64, .varyings = false);
 

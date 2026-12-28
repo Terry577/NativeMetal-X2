@@ -14,8 +14,21 @@
 
 namespace {
 
-inline bool is_a840_chip(uint32_t chip_id) {
-    return (chip_id & 0xffffff00u) == 0x44050a00u;
+constexpr uint64_t kAdrenoVaEnd = NM_ADRENO740_VA_START + NM_ADRENO740_VA_SIZE;
+
+NmEmitStatus validate_x2_texture(const NmA740TextureDescParams *p) {
+    if (!p) return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
+    if (p->layout != NM_LAYOUT_LINEAR ||
+        (p->pixel_format != NM_FMT_BGRA8_UNORM && p->pixel_format != NM_FMT_RGBA8_UNORM) ||
+        p->tex_type != NM_A740_TEX_2D || p->depth_or_layers > 1 || p->plane1_gpu_va ||
+        p->sample_count > 1 || p->mip_levels > 1)
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    const uint64_t bytes = uint64_t{p->stride_bytes} * p->height;
+    if (p->gpu_va >= kAdrenoVaEnd || bytes > kAdrenoVaEnd - p->gpu_va ||
+        p->stride_bytes < 4ull * p->width || p->stride_bytes > 0xffffffu / 8 ||
+        bytes > UINT32_MAX || (p->array_pitch_bytes && p->array_pitch_bytes < bytes))
+        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+    return NM_EMIT_OK;
 }
 
 // Mesa a8xx_enums.xml `enum a8xx_tex_swiz` & fdl/fd6_format_table.h `fdl8_swiz`:
@@ -800,7 +813,7 @@ NmEmitStatus nm_a740_compute_linear_mip_layout(uint32_t width0, uint32_t height0
 }
 
 static NmEmitStatus pack_buffer_descriptor_impl(uint64_t gpu_va, uint64_t size_bytes,
-                                                bool is_a840, uint32_t out_dwords[16]) {
+                                                bool gen8, uint32_t out_dwords[16]) {
     if (!out_dwords || gpu_va == 0 || size_bytes == 0 || size_bytes > UINT32_MAX) {
         return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
     }
@@ -821,7 +834,7 @@ static NmEmitStatus pack_buffer_descriptor_impl(uint64_t gpu_va, uint64_t size_b
     const uint32_t elements = std::max<uint32_t>(
         1u, static_cast<uint32_t>(std::min<uint64_t>(raw_elems, (1ULL << 29u) - 1ULL)));
 
-    if (is_a840) {
+    if (gen8) {
         // Mesa fdl/fd6_view.cc:631-642 & a8xx_descriptors.xml (DESC_BUFFER):
         // A8XX buffer descriptors take an exact byte address in DW0..1 (no STARTOFFSETTEXELS).
         out_dwords[0] = static_cast<uint32_t>(gpu_va & 0xFFFFFFFFULL);
@@ -890,7 +903,12 @@ NmEmitStatus nm_a840_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes
 
 NmEmitStatus nm_pm4_pack_buffer_descriptor(uint32_t chip_id, uint64_t gpu_va, uint64_t size_bytes,
                                            uint32_t out_dwords[16]) {
-    return pack_buffer_descriptor_impl(gpu_va, size_bytes, is_a840_chip(chip_id), out_dwords);
+    if (!NM_IS_SUPPORTED_ADRENO_CHIP_ID(chip_id)) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    if (NM_IS_ADRENO_X2_85_CHIP_ID(chip_id) &&
+        (gpu_va >= kAdrenoVaEnd || size_bytes > kAdrenoVaEnd - gpu_va ||
+         size_bytes > (1ull << 30) - ((gpu_va & 3) ? 2 : 4)))
+        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
+    return pack_buffer_descriptor_impl(gpu_va, size_bytes, NM_IS_GEN8_CHIP_ID(chip_id), out_dwords);
 }
 
 NmEmitStatus nm_a740_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes,
@@ -917,7 +935,7 @@ NmEmitStatus nm_a740_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes,
 static NmEmitStatus pack_texture_descriptor_impl(const NmA740TextureDescParams *params,
                                                  const uint8_t swizzle_rgba[4],
                                                  float min_lod_clamp,
-                                                 bool is_a840,
+                                                 bool gen8,
                                                  uint32_t out_dwords[16]) {
     if (!params || !out_dwords || params->gpu_va == 0 || params->width == 0 || params->height == 0) {
         return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
@@ -968,7 +986,7 @@ static NmEmitStatus pack_texture_descriptor_impl(const NmA740TextureDescParams *
             return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
         }
         std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
-        if (is_a840) {
+        if (gen8) {
             out_dwords[0] = static_cast<uint32_t>(params->gpu_va & 0xFFFFFFFFULL);
             out_dwords[1] =
                 static_cast<uint32_t>((params->gpu_va >> 32u) & 0x1FFFFULL) |
@@ -1228,7 +1246,7 @@ static NmEmitStatus pack_texture_descriptor_impl(const NmA740TextureDescParams *
         return last_slice_size;
     };
 
-    if (is_a840) {
+    if (gen8) {
         // Match Mesa 85fda3b36405 `fdl/fd6_view.cc:349-431` & `a8xx_descriptors.xml` bit-for-bit.
         out_dwords[0] = static_cast<uint32_t>(pixel_va & 0xFFFFFFC0ULL);
         out_dwords[1] =
@@ -1384,22 +1402,32 @@ NmEmitStatus nm_a840_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
 
 NmEmitStatus nm_pm4_pack_texture_descriptor(uint32_t chip_id, const NmA740TextureDescParams *params,
                                             uint32_t out_dwords[16]) {
-    return pack_texture_descriptor_impl(params, nullptr, 0.0f, is_a840_chip(chip_id), out_dwords);
+    if (!NM_IS_SUPPORTED_ADRENO_CHIP_ID(chip_id)) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    if (NM_IS_ADRENO_X2_85_CHIP_ID(chip_id)) {
+        const auto st = validate_x2_texture(params);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return pack_texture_descriptor_impl(params, nullptr, 0.0f, NM_IS_GEN8_CHIP_ID(chip_id), out_dwords);
 }
 
 NmEmitStatus nm_pm4_pack_texture_descriptor_ex(uint32_t chip_id, const NmA740TextureDescParams *params,
                                                const uint8_t swizzle_rgba[4],
                                                float min_lod_clamp,
                                                uint32_t out_dwords[16]) {
-    return pack_texture_descriptor_impl(params, swizzle_rgba, min_lod_clamp, is_a840_chip(chip_id), out_dwords);
+    if (!NM_IS_SUPPORTED_ADRENO_CHIP_ID(chip_id)) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    if (NM_IS_ADRENO_X2_85_CHIP_ID(chip_id)) {
+        const auto st = validate_x2_texture(params);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return pack_texture_descriptor_impl(params, swizzle_rgba, min_lod_clamp, NM_IS_GEN8_CHIP_ID(chip_id), out_dwords);
 }
 
-static NmEmitStatus pack_null_texture_descriptor_impl(bool is_a840, uint32_t out_dwords[16]) {
+static NmEmitStatus pack_null_texture_descriptor_impl(bool gen8, uint32_t out_dwords[16]) {
     if (!out_dwords) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
-    if (is_a840) {
+    if (gen8) {
         // Adreno 840 (A8XX, fdl/fd6_view.cc): BASE_LO/HI=0, WIDTH=HEIGHT=0, TYPE=TEX_BUFFER,
         // FMT=FMT6_8_8_8_8_UNORM, SWAP=WZYX, SWIZ=ZERO x4, TILE_MODE=TILE6_LINEAR.
         const uint32_t sz = a6xx_swiz_to_a8xx(A6XX_TEX_ZERO);
@@ -1431,11 +1459,12 @@ NmEmitStatus nm_a740_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
 }
 
 NmEmitStatus nm_pm4_pack_null_texture_descriptor(uint32_t chip_id, uint32_t out_dwords[16]) {
-    return pack_null_texture_descriptor_impl(is_a840_chip(chip_id), out_dwords);
+    if (!NM_IS_SUPPORTED_ADRENO_CHIP_ID(chip_id)) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    return pack_null_texture_descriptor_impl(NM_IS_GEN8_CHIP_ID(chip_id), out_dwords);
 }
 
 static NmEmitStatus pack_sampler_descriptor_impl(const NmA740SamplerDescParams *params,
-                                                 bool is_a840,
+                                                 bool gen8,
                                                  uint32_t out_dwords[16]) {
     if (!params || !out_dwords) {
         return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ARGUMENT);
@@ -1467,7 +1496,7 @@ static NmEmitStatus pack_sampler_descriptor_impl(const NmA740SamplerDescParams *
         default:                          fast_bc = A6XX_BORDER_COLOR_0_0_0_0; break;
     }
 
-    if (is_a840) {
+    if (gen8) {
         // Match Mesa 85fda3b36405 `tu_sampler.cc:92-125` & `a8xx_descriptors.xml` bit-for-bit.
         out_dwords[0] =
             (mip_linear ? 1u : 0u) |
@@ -1534,7 +1563,8 @@ NmEmitStatus nm_a840_pack_sampler_descriptor(const NmA740SamplerDescParams *para
 
 NmEmitStatus nm_pm4_pack_sampler_descriptor(uint32_t chip_id, const NmA740SamplerDescParams *params,
                                             uint32_t out_dwords[16]) {
-    return pack_sampler_descriptor_impl(params, is_a840_chip(chip_id), out_dwords);
+    if (!NM_IS_SUPPORTED_ADRENO_CHIP_ID(chip_id)) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    return pack_sampler_descriptor_impl(params, NM_IS_GEN8_CHIP_ID(chip_id), out_dwords);
 }
 
 } // extern "C"
