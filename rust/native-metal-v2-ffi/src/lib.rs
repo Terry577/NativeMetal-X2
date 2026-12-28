@@ -1967,6 +1967,27 @@ pub extern "C" fn nm_v2_device_trim_on_pressure(
     })
 }
 
+// Block-compressed images have rows of blocks. The last row needs only its actual
+// payload, with no trailing stride padding. Use the same checks for heap, BO and view.
+fn compressed_rows_fit(
+    pixel_format: u16,
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    size_bytes: u64,
+) -> bool {
+    let min_row = metal_plan::format_tight_row_bytes(pixel_format, width);
+    let block_rows = u64::from(metal_plan::format_block_rows(pixel_format, height));
+    if stride_bytes == 0 || (stride_bytes & 63) != 0 || u64::from(stride_bytes) < min_row {
+        return false;
+    }
+    block_rows
+        .checked_sub(1)
+        .and_then(|rows| rows.checked_mul(u64::from(stride_bytes)))
+        .and_then(|bytes| bytes.checked_add(min_row))
+        .is_some_and(|min_size| size_bytes >= min_size)
+}
+
 fn resource_alloc_impl(
     dev: *mut NmV2Device,
     kind: u16,
@@ -1996,6 +2017,16 @@ fn resource_alloc_impl(
     }
     if layout == ImageLayout::Ubwc4 as u16 && host_import_addr != 0 {
         return NM_V2_ERR_UNSUPPORTED;
+    }
+    if metal_plan::is_compressed_format(pixel_format) {
+        if layout == ImageLayout::Ubwc4 as u16 {
+            return NM_V2_ERR_UNSUPPORTED;
+        }
+        if width > 0 && height > 0
+            && !compressed_rows_fit(pixel_format, width, height, stride_bytes, size_bytes)
+        {
+            return NM_V2_ERR_INVALID_ARG;
+        }
     }
     let req_gpu_access = if gpu_access_mask == 0 {
         3
@@ -2449,7 +2480,7 @@ fn resource_alloc_impl(
         d.imported_token_filter.insert(desc.token.id);
     }
     if layout == ImageLayout::Ubwc4 as u16 {
-        // Backend initialized the 0xFF uncompressed UBWC flag plane via CPU view; mark dirty
+        // Backend initialized the uncompressed UBWC flag plane via CPU view; mark dirty
         // so non-coherent backends clean it before first GPU access.
         g.cache.mark_cpu_written(desc.token);
         g.telemetry.ubwc_alloc_count = g.telemetry.ubwc_alloc_count.saturating_add(1);
@@ -2649,8 +2680,8 @@ fn resource_create_view_impl(
     if parent_desc.layout == ImageLayout::Ubwc4 as u16
         || parent_desc.layout == ImageLayout::Tiled6_3 as u16
     {
-        let parent_bpp = metal_plan::bytes_per_pixel(parent_desc.pixel_format);
-        let view_bpp = metal_plan::bytes_per_pixel(pixel_format);
+        let parent_block = metal_plan::format_block_info(parent_desc.pixel_format);
+        let view_block = metal_plan::format_block_info(pixel_format);
         let parent_samples = g
             .tiled_sample_counts
             .get(&parent_desc.token.id)
@@ -2697,20 +2728,30 @@ fn resource_create_view_impl(
                     || width != parent_desc.width
                     || height != parent_desc.height
                     || stride_bytes != parent_desc.stride_bytes
-                    || parent_bpp == 0
-                    || view_bpp != parent_bpp))
+                    || parent_block.2 == 0
+                    || view_block != parent_block))
         {
             g.last_error = format!(
-                "tiled/ubwc view mismatch parent_layout={} view_layout={} off={} sz={}/{} {}x{} vs {}x{} stride={}/{} bpp={}/{}",
+                "tiled/ubwc view mismatch parent_layout={} view_layout={} off={} sz={}/{} {}x{} vs {}x{} stride={}/{} blocks={:?}/{:?}",
                 parent_desc.layout, view_layout, byte_offset, view_size_bytes, parent_desc.gpu_addr.size_bytes,
                 width, height, parent_desc.width, parent_desc.height, stride_bytes, parent_desc.stride_bytes,
-                view_bpp, parent_bpp
+                view_block, parent_block
             );
             return NM_V2_ERR_UNSUPPORTED;
         }
     } else if view_layout != ImageLayout::Linear as u16 {
         g.last_error = format!("linear parent cannot create non-linear view layout={}", view_layout);
         return NM_V2_ERR_UNSUPPORTED;
+    } else if metal_plan::is_compressed_format(pixel_format)
+        && width > 0
+        && height > 0
+        && !compressed_rows_fit(pixel_format, width, height, stride_bytes, view_size_bytes)
+    {
+        g.last_error = format!(
+            "invalid compressed linear view size={} stride={} ({}x{} fmt={})",
+            view_size_bytes, stride_bytes, width, height, pixel_format
+        );
+        return NM_V2_ERR_INVALID_ARG;
     }
     let Some(end_off) = byte_offset.checked_add(view_size_bytes) else {
         g.last_error = format!("view offset overflow off={} sz={}", byte_offset, view_size_bytes);
@@ -2968,19 +3009,7 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
             return NM_V2_ERR_INVALID_ARG;
         }
         if metal_plan::is_compressed_format(pixel_format) && width > 0 && height > 0 {
-            let min_row = metal_plan::format_tight_row_bytes(pixel_format, width);
-            let block_rows = u64::from(metal_plan::format_block_rows(pixel_format, height));
-            if stride_bytes == 0 || (stride_bytes & 63) != 0 || u64::from(stride_bytes) < min_row {
-                return NM_V2_ERR_INVALID_ARG;
-            }
-            let Some(min_tight) = block_rows
-                .saturating_sub(1)
-                .checked_mul(u64::from(stride_bytes))
-                .and_then(|v| v.checked_add(min_row))
-            else {
-                return NM_V2_ERR_INVALID_ARG;
-            };
-            if size_bytes < min_tight {
+            if !compressed_rows_fit(pixel_format, width, height, stride_bytes, size_bytes) {
                 return NM_V2_ERR_INVALID_ARG;
             }
             if img_layout == ImageLayout::Tiled6_3 {
@@ -8955,6 +8984,12 @@ pub extern "C" fn nm_v2_batch_commit(
     batch_commit_impl(dev, batch, &[], out_fence_value)
 }
 
+// Gen8 must clean CPU-written glyphs and textures on every submit. Only opt in
+// known Gen7 targets to IOSurface seed tags and Managed NoCopy generation tracking.
+fn supports_import_seed_skip(chip_id: u32) -> bool {
+    matches!(chip_id, ADRENO740_CHIP_ID | native_metal_schema::ADRENO750_CHIP_ID)
+}
+
 /// Commit variant carrying commit-time `IOSurfaceGetSeed()` snapshots for `UniXNU/Adreno740`
 /// Method 19 `SubmitManifest` `P0-B1` `cpu_tag` `impw` cache-clean skipping.
 /// Non-IOSurface imports (or any token absent from `import_seeds`) conservatively receive
@@ -8968,13 +9003,19 @@ pub extern "C" fn nm_v2_batch_commit_with_seeds(
     out_fence_value: *mut u64,
 ) -> i32 {
     guard_ffi(|| {
-        if import_seed_count > 0 && import_seeds.is_null() {
+        if dev.is_null()
+            || batch.is_null()
+            || out_fence_value.is_null()
+            || (import_seed_count > 0 && import_seeds.is_null())
+        {
             return NM_V2_ERR_INVALID_ARG;
         }
-        // Conservatively pass empty import_seeds so P0-B1 IOSurfaceGetSeed() cpu_tag
-        // never skips kernel/userspace cache cleans for CPU-written glyph/UI surfaces.
-        let _ = (import_seeds, import_seed_count);
-        batch_commit_impl(dev, batch, &[], out_fence_value)
+        let seeds = if import_seed_count != 0 && supports_import_seed_skip(unsafe { (*dev).chip_id }) {
+            unsafe { core::slice::from_raw_parts(import_seeds, import_seed_count as usize) }
+        } else {
+            &[]
+        };
+        batch_commit_impl(dev, batch, seeds, out_fence_value)
     })
 }
 
@@ -9916,9 +9957,8 @@ fn batch_commit_impl(
             }
         }
         let has_views = !g.view_to_root.is_empty();
-        // Disable R15-1 Managed NoCopy dcache-clean skip on Adreno 840 to prevent stale
-        // CPU-written glyph/texture uploads (black blocks / missing text).
-        let has_managed = false && !g.managed_roots_phase3.is_empty();
+        // Non-opted-in chips receive an empty seed slice at the FFI boundary.
+        let has_managed = !g.managed_roots_phase3.is_empty();
         let mut extra_clean_calls = 0u64;
         let mut extra_clean_bytes = 0u64;
         if used_unlocked && !scratch_guard.deferred_cache_prep.is_empty() {
@@ -12194,12 +12234,14 @@ mod tests {
             NM_V2_OK
         );
         assert!(rt_ubwc.token_id != 0 && (rt_ubwc.gpu_va & 4095) == 0);
-        // Verify backend initialized UBWC flag plane to 0xFF (all uncompressed blocks)
+        // Verify the uncompressed UBWC sentinel and every byte of the flag plane.
         assert!(!rt_ubwc.cpu_ptr.is_null());
         let flag_slice = unsafe {
             core::slice::from_raw_parts(rt_ubwc.cpu_ptr.cast::<u8>(), ubwc_c.flag_total_bytes as usize)
         };
-        assert!(flag_slice.iter().all(|&b| b == 0xFF));
+        assert_eq!(metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE, 0x1f);
+        assert!(!flag_slice.is_empty());
+        assert!(flag_slice.iter().all(|&b| b == metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE));
 
         // Verify capability flags: UBWC_APPROVED_BY_BACKEND + GMEM_APPROVED_BY_BACKEND, NOT SCANOUT_COMPATIBLE
         {
@@ -12569,7 +12611,7 @@ mod tests {
         );
         assert_eq!(hbuf_b.gpu_va, heap.gpu_va + 4096);
 
-        // Contract 7 negative: UBWC4 inside MTLHeap rejected!
+        // An owned heap supports UBWC4, but 65536 bytes cover only the pixel plane.
         let mut bad_heap_ubwc = NmV2ResourceInfo::default();
         assert_eq!(
             nm_v2_resource_alloc_in_heap(
@@ -12578,8 +12620,9 @@ mod tests {
                 PixelFormat::Bgra8Unorm as u16, ImageLayout::Ubwc4 as u16,
                 128, 128, 512, &mut bad_heap_ubwc
             ),
-            NM_V2_ERR_UNSUPPORTED
+            NM_V2_ERR_PLAN
         );
+        assert_eq!(bad_heap_ubwc.token_id, 0);
 
         // 3. Allocate mipmap texture, UBWC4 texture (+ valid same-layout sRGB view!), indirect/index/event buffers,
         //    shaders, and 4 MRT render targets + TILE6_3 depth.
@@ -12592,6 +12635,27 @@ mod tests {
             NM_V2_OK
         );
         let ubwc_128 = metal_plan::compute_ubwc4_layout(128, 128, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
+        assert_eq!(ubwc_128.pixel_pitch, 512);
+        assert!(ubwc_128.total_bo_bytes > 65536);
+        let mut heap_ubwc = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_in_heap(
+                dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags,
+                ResourceKind::Texture2D as u16, 16384, ubwc_128.total_bo_bytes, 4096,
+                PixelFormat::Bgra8Unorm as u16, ImageLayout::Ubwc4 as u16,
+                128, 128, ubwc_128.pixel_pitch, &mut heap_ubwc
+            ),
+            NM_V2_OK
+        );
+        assert_ne!(heap_ubwc.token_id, 0);
+        assert_eq!(heap_ubwc.gpu_va, heap.gpu_va + 16384);
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev, heap_ubwc.token_id, heap_ubwc.token_generation,
+                heap_ubwc.token_kind, heap_ubwc.token_flags
+            ),
+            NM_V2_OK
+        );
         let mut ubwc_tex = NmV2ResourceInfo::default();
         assert_eq!(
             nm_v2_resource_alloc_with_layout(
@@ -13761,8 +13825,10 @@ mod tests {
 
     #[test]
     fn stage_b_run9_followup_regressions() {
-        let mut dev: *mut NmV2Device = core::ptr::null_mut();
-        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
+        mock.params_flags &= !backend_xnu_adreno::abi::params_flags::OWNED_COHERENT;
+        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect non-coherent mock backend");
+        let dev = device_create_with_backend(backend);
 
         // 1) Exact parent sample_count validation for TILE6_3 slice views:
         //    (a) A 64x1 1x Stencil8 surface with padded stride=256 (size=8192) MUST reject
@@ -13930,6 +13996,7 @@ mod tests {
             ),
             NM_V2_OK
         );
+        assert_eq!(parent.coherency_mode, CoherencyMode::HostImportExplicitMaint as u32);
         let mut v1 = NmV2ResourceInfo::default();
         let mut v2 = NmV2ResourceInfo::default();
         assert_eq!(
@@ -15498,6 +15565,16 @@ mod tests {
     }
 
     #[test]
+    fn import_seed_skip_requires_known_gen7_target() {
+        assert!(supports_import_seed_skip(ADRENO740_CHIP_ID));
+        assert!(supports_import_seed_skip(native_metal_schema::ADRENO750_CHIP_ID));
+        assert!(!supports_import_seed_skip(native_metal_schema::ADRENO840_CHIP_ID));
+        assert!(!supports_import_seed_skip(0x4405_0a31)); // A840 variant
+        assert!(!supports_import_seed_skip(native_metal_schema::ADRENO_X2_85_CHIP_ID)); // X2-85
+        assert!(!supports_import_seed_skip(0));
+    }
+
+    #[test]
     fn ffi_method19_import_seeds_and_r21_status_page_and_pressure_trim() {
         let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
         mock.params_flags |= backend_xnu_adreno::abi::params_flags::SUBMIT_MANIFEST
@@ -16739,6 +16816,10 @@ mod tests {
         assert_eq!(bc7_pitch, 16320);
         let bc7_bytes = u64::from(bc7_pitch) * 60; // 979,200 B
 
+        // 5x5 texels occupy two rows of two blocks each. Only the first row requires padding.
+        assert!(compressed_rows_fit(bc7_unorm, 5, 5, 64, 96));
+        assert!(!compressed_rows_fit(bc7_unorm, 5, 5, 64, 95));
+
         // 1. UBWC_4 MUST be rejected for compressed BC1..BC7.
         let mut bad_res = NmV2ResourceInfo::default();
         assert_eq!(
@@ -16938,6 +17019,17 @@ mod tests {
                 256,
                 t63.pixel_pitch,
                 &mut bad_res,
+            ),
+            NM_V2_ERR_UNSUPPORTED
+        );
+
+        // Equal bytes per block are insufficient when the block footprint differs.
+        assert_eq!(
+            nm_v2_resource_create_view_with_layout(
+                dev, bc7_t63.token_id, bc7_t63.token_generation, bc7_t63.token_kind,
+                bc7_t63.token_flags, ResourceKind::TextureView as u16, ImageLayout::Tiled6_3 as u16,
+                0, bc7_t63.size_bytes, PixelFormat::Astc5x4Srgb as u16,
+                256, 256, t63.pixel_pitch, &mut bad_res,
             ),
             NM_V2_ERR_UNSUPPORTED
         );
@@ -17487,8 +17579,10 @@ mod tests {
 
     #[test]
     fn test_r15_managed_nocopy_dcache_skip_compute_bundle_and_lease_pool() {
-        let mut dev: *mut NmV2Device = core::ptr::null_mut();
-        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
+        mock.reject_rw_coherent_map = true;
+        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
+        let dev = device_create_with_backend(backend);
         assert!(!dev.is_null());
 
         // Allocate two host-imported buffers (one Managed NoCopy, one Shared NoCopy), plus a
@@ -17518,6 +17612,7 @@ mod tests {
             ),
             NM_V2_OK
         );
+        assert_eq!(res_managed.coherency_mode, CoherencyMode::HostImportExplicitMaint as u32);
         assert_eq!(
             nm_v2_resource_create_view(
                 dev,
@@ -17551,6 +17646,7 @@ mod tests {
             ),
             NM_V2_OK
         );
+        assert_eq!(res_shared.coherency_mode, CoherencyMode::HostImportExplicitMaint as u32);
         assert_eq!(
             nm_v2_resource_alloc(dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut res_cs),
             NM_V2_OK

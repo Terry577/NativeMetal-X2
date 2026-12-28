@@ -41,3 +41,7 @@ python3.14 cpp/air-to-nir/tools/test_x2_85_air.py --msl-compiler in-process --me
 python3.14 tools/x2/build.py
 ../.build/surface/x2-inspect --load
 ```
+
+### 回归修复
+
+已定位 M0 的 6 项历史 FFI 失败。仅 740/750 使用已验证的导入种子去重，840 和 X2 仍保守处理。恢复压缩块行跨度和视图边界检查。对照 86e2e33 的硬件标记，校验整个非空 UBWC 标志平面为 0x1f。原 heap 测试的 65536 字节仅够像素，按现有接口精确检查规划失败及空令牌，并增测完整大小的分配和释放。显式测试非一致性映射，保留一致性场景。修复前所有失败原文在 base-host.log，复测 ffi-integrated.log 为 39/39。未启用 X2 压缩路径。
