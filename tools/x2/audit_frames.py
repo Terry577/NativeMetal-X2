@@ -137,7 +137,12 @@ def audit(path, match, totals):
     w, h, scene, fmt, timing = match.groups()
     w, h = int(w), int(h)
     check(32 <= w <= 2880 and 32 <= h <= 1920 and scene in SCENES and not path.is_symlink(), 'unknown case or symlink')
-    log = read(path/'render.log').decode()
+    if (path/'pm4').is_dir():
+        log = read(path/'native.log').decode()
+        path = path/'pm4'
+        check(not path.is_symlink(), 'unexpected capture symlink')
+    else:
+        log = read(path/'render.log').decode()
     line = re.search(rf'scene={scene} size={w}x{h} format={fmt} frames=(\d+) read={timing}', log)
     check(line, 'missing frame count or scene identity in render.log')
     split = scene == 'split'
@@ -252,6 +257,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('capture_root', type=Path)
     root = parser.parse_args().capture_root
+    check(root.resolve().is_relative_to(Path(__file__).resolve().parents[3]),'keep captures in the workspace')
     print(LIMITS, flush=True)
     totals, cases = Counter(), set()
     for path in sorted(root.iterdir()):

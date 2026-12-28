@@ -27,6 +27,7 @@ def main():
     ap.add_argument("--mesa-build", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--msl-compiler", choices=("xcrun", "in-process"), required=True)
+    ap.add_argument("--sanitize", action="store_true", help="Build host tests with ASan and UBSan")
     args = ap.parse_args()
     out = args.out.resolve()
     out.mkdir(exist_ok=True, parents=True)
@@ -41,6 +42,8 @@ def main():
                        CLANG_MODULE_CACHE_PATH=str(out / "clang-modules")))
 
     cpp = ["clang++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-O2"]
+    if args.sanitize:
+        cpp += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]
     source = AIR / "tests/x2_85_air.metal"
     mtlb = out / "x2_85.metallib"
     print(f"MSL compiler: {args.msl_compiler}; source: {source.name}", flush=True)

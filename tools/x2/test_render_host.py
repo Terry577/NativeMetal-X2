@@ -60,7 +60,7 @@ def case(base, env, width, height, frames, scene, fmt, read):
           'cpu_blit_attempts=0 inflight=0 ' in text, f'unexpected pipeline counters in {path}')
     kmd = numbers(text.split('KMD HOST ')[-1].splitlines()[0])
     for k,v in dict(opens=1,refused=0,frames=submits,submit=submits,calls=submits,lost=0,live=0,
-                    ownmib=0,left=1,apprefused=0,newqueue=1,closequeue=1,writes=0,place=1).items():
+                    ownmib=0,left=1,apprefused=0,newqueue=1,closequeue=1,writes=0,place=int(env['KMD_APP'])).items():
         check(kmd[k]==v, f'bad {k} in {path}')
     check(0<kmd['alloc']==kmd['free']==kmd['map']==kmd['maps']==kmd['unmaps']==kmd['cpumap']
           ==kmd['cpuunmap'] and kmd['wait']>=submits, f'leak or missing wait in {path}')
@@ -115,6 +115,11 @@ def main():
         result=run('x2-render','--host',64,64,1,'same','bgra','immediate',dest=base/(key+'.log'),
                    env={**env,'NATIVE_METAL_'+key:'1'},expected_failure=True)
         check('frames=0 calls=0' in result and 'FAIL' in result, 'unexpected submission with '+key)
+    high=base/'slot24'
+    high.mkdir()
+    case(high,dict(env,KMD_APP='24'),64,64,8,'same','bgra','delayed')
+    high_log=(high/'64x64-same-bgra-delayed/render.log').read_text()
+    check('va_start=0xc80000000' in high_log, 'lost high application slot bits')
     # Separate clients: neither fault may retry or reach the second frame.
     fault=base/'closed.flag'
     denied=run('x2-render','--host',64,64,3,'triangle','bgra','immediate',

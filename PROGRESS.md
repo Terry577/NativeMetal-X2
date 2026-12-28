@@ -4,7 +4,7 @@
 
 | 阶段 | 主机状态 | 下一步 |
 | --- | --- | --- |
-| M0 | 原版基线已复现，完整 A840 构建阻塞 | 确认公开 Mesa 的 IR3 接口，保留失败记录 |
+| M0 | 已复现原版失败，公开 Mesa 兼容对照通过 | 原样构建仍需缺失的可选 NIR 优化和原附件 |
 | M1 | 主机编译及插件加载通过 | Surface 真实芯片信息与服务连接待验 |
 | M2 | 主机协议、哨兵与故障测试通过 | 真实 GPU 写入、等待与回收待验 |
 | M3 | 线性 SYSMEM 主机矩阵和离线回放通过 | 真机原生与 Turnip 对照、GPU 像素及内核状态待验 |
@@ -65,3 +65,24 @@ python3.14 tools/x2/build.py
 - 公开 Mesa 的 A840 对照已另行构建。仅在 .build/base-compat-obj 内的临时 ir3_pipeline.cpp 为缺失的可选优化加入编译期判断。构建和签名验证通过，日志 reference-compat.log。原始构建失败记录仍有效。
 - 真实编译路径的 2 项 ObjC 测试又分别跑了三轮，确认 AIR 编译器回收重建及进程内 MTLCompiler 请求 13、5 的编译链接。共 40 项通过，剩 5 项系统集成检查和 1 项可选 CPU 争用基准未运行。
 - 首轮完整主机记录见 m3-final-matrix.log。48 组、4800 帧、5600 次完成、6400 个 SYSMEM 通道，抽取 768 批逐字重编码，另核查 1344 次绘制状态。主机不光栅化，未进行 GPU 像素、真机 fence 或桌面检查。
+
+## 本轮交付与恢复点
+
+| 提交 | 作用 |
+| --- | --- |
+| 4f3edec | M0 主机基线、探针与初始修复 |
+| d546c94、80a214a | M1 精确芯片、实际编译、独立设备与 FFI 回归 |
+| 236b845、3af97ee | M2 显式传输协议、BO 和状态长度检查 |
+| 1a41fb4、67dbaad | M3 共用前端回归、Gen8 PM4、绘制与捕获验证 |
+
+- 最终主机日志在工作区 .build/logs/x2-verified.log、.build/logs/checks-y_s4jba5/。矩阵为 .build/m3-runs/tmpxf_0dthv/，诊断为 .build/bo-audit/tmp5g0nioqo/。首轮集成因 Rust 专用 NM_CFFDUMP 泄入打包检查而按预期拒绝，已将变量限制在 Rust 子进程，全部重跑通过。高地址应用槽另测 8 批，连同 768 批矩阵共回放 776 批，逐字一致。
+- 常规服务未修改。单独诊断副本仅把 RD 导出上限从 2 MiB 调到 4 MiB，检查 24 组顶点、18 组颜色、6 次采样和 2 组纹理上传。先检查原始文件 SHA，再对照原服务 texture 两帧共同区域。此副本不进入真机包。
+- Xcode 下载 Metal Toolchain 27B47 时自动写入系统 MobileAsset 缓存并导出到 .build。未挂载、安装或替换系统工具链。实际构建用进程内 MTLCompiler。
+- 继续工作先读 [报告](docs/x2-report.md)、[48 组结果](docs/x2-host-results.json) 与 [首轮步骤](docs/x2-first-run.md)。复跑命令为下列两行。第一个命令中的路径仅指本次本地诊断录制。新环境改用 --bo-capture。第二个命令要求已有对应提交的干净源码和已验证产物。
+
+```sh
+python3.14 tools/x2/verify.py --platform-host --verify-bo ../.build/bo-audit/tmp5g0nioqo
+python3.14 tools/x2/package.py
+```
+
+- 下一步仅在目标设备上手动按 --check、--probe、--bo、--smoke、--full 顺序逐项放行。保留当前 Turnip 桌面。真实原始芯片 ID 的来源、GPU 可见性、栅栏、像素、内核回收和稳定性仍为待验项。失败时保留第一现场，停止新提交。

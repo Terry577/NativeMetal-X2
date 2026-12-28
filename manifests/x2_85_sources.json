@@ -1,0 +1,46 @@
+{
+  "source_base": "5620c1960cfd2d2fb6588a87cbf409ea61e52134",
+  "repositories": [
+    {
+      "path": "NativeMetal-A840",
+      "commit": "5620c1960cfd2d2fb6588a87cbf409ea61e52134",
+      "tree": "b5f31c9ff1f76a1ac952e388c19499b226b8303c",
+      "origin": "https://github.com/zhangxucheng018/NativeMetal.git",
+      "use": "optional A840 baseline and host probe"
+    },
+    {
+      "path": "Surface-X2-Hackintosh",
+      "commit": "6c5b0e19bbc185fa4058d3010d56384301fe9efc",
+      "tree": "a07f563df3dfc7c7cddbcf4724f43b8eea86c4de",
+      "use": "optional application ABI host fixture"
+    },
+    {
+      "path": "UniXNU-iceland",
+      "commit": "f77b02bb8a6a51a25db03bb267cdb0e6402d2ca1",
+      "tree": "6a6a9eaa1408a0834a6a7e52c2476676cf5e6fef",
+      "origin": "https://github.com/UniXNU/UniXNU-iceland.git",
+      "use": "A840 source analysis only"
+    },
+    {
+      "path": "mesa",
+      "commit": "85fda3b36405bcaea8bffc64aa4f2651dc90770d",
+      "tree": "b72ff1eb2138026ed6aba524770899faabf7d7c8",
+      "origin": "https://github.com/chaotic-cx/mesa-mirror.git",
+      "use": "compiler build"
+    },
+    {
+      "path": "UniXNU",
+      "commit": "45d3308c932cc32ee3b604900ed4e347a4ba59d1",
+      "tree": "8d0a3adafe41b35df344b903fbd64d2f42a5dc5e",
+      "origin": "https://github.com/UniXNU/UniXNU.git",
+      "use": "compiler build"
+    },
+    {
+      "path": "UniXNU/drivers/Adreno740",
+      "commit": "9bf9160945029173f2c64a688f8caed8d74927c5",
+      "tree": "6ba75755cdf6a1a8ca603c1943311c0cd1005878",
+      "origin": "https://github.com/UniXNU/Adreno740.git",
+      "use": "compiler build"
+    }
+  ]
+}
