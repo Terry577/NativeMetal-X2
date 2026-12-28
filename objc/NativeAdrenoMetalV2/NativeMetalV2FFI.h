@@ -87,7 +87,9 @@ typedef struct NmV2TelemetrySnapshot {
     uint32_t inflight_batches;
 } NmV2TelemetrySnapshot;
 
+enum NmV2TransportProfile { NM_V2_STANDARD = 0, NM_V2_SURFACE = 1 };
 int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev);
+int32_t nm_v2_device_create_with_profile(uint32_t accelerator_port, uint32_t profile, NmV2Device **out_dev);
 void nm_v2_device_destroy(NmV2Device *dev);
 uint32_t nm_v2_device_copy_last_error(NmV2Device *dev, char *buf, uint32_t buf_len);
 int32_t nm_v2_device_get_info(NmV2Device *dev, NmV2DeviceInfo *out_info);

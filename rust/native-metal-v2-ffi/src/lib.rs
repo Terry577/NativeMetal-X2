@@ -886,6 +886,8 @@ impl DeviceInner {
 pub struct NmV2Device {
     device_id: u64,
     chip_id: u32,
+    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    surface_transport: bool,
     next_batch_id: AtomicU64,
     /// Monotonic view/subresource token sequence shared by locked & deferred heap sub-alloc paths.
     next_view_seq: AtomicU64,
@@ -1378,6 +1380,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
     let device_id = NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed);
     let chip_id = backend.device_info().chip_id;
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    let surface_transport = backend.is_surface();
+    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     let wait_fence_handle = backend.transport().wait_fence_handle();
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     let queue_id = backend.queue_id() as u32;
@@ -1395,6 +1399,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
     let dev = Box::new(NmV2Device {
         device_id,
         chip_id,
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        surface_transport,
         next_batch_id: AtomicU64::new(1),
         next_view_seq: AtomicU64::new(1),
         submitted_fence: AtomicU64::new(0),
@@ -1458,7 +1464,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             last_error: String::new(),
             prepare_scratch: metal_plan::PrepareScratch::default(),
             #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
-            use_unlocked_bo_free: wait_fence_handle.is_some(),
+            use_unlocked_bo_free: wait_fence_handle.is_some() && !surface_transport,
             #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
             pending_unlocked_bo_frees: Vec::new(),
             cleaning_bo_ids: Vec::new(),
@@ -1485,6 +1491,16 @@ pub extern "C" fn nm_v2_device_create(
     accelerator_port: u32,
     out_dev: *mut *mut NmV2Device,
 ) -> i32 {
+    nm_v2_device_create_with_profile(accelerator_port, 0, out_dev)
+}
+
+/// Select the user-client ABI separately from the GPU identity reported by that client.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_create_with_profile(
+    accelerator_port: u32,
+    profile: u32,
+    out_dev: *mut *mut NmV2Device,
+) -> i32 {
     guard_ffi(|| {
         if out_dev.is_null() {
             return NM_V2_ERR_INVALID_ARG;
@@ -1492,9 +1508,15 @@ pub extern "C" fn nm_v2_device_create(
         unsafe {
             *out_dev = core::ptr::null_mut();
         }
+        if profile > 1 {
+            return NM_V2_ERR_UNSUPPORTED;
+        }
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
-        let transport = match backend_xnu_adreno::transport::iokit::IoKitAdrenoTransport::open(
+        use backend_xnu_adreno::transport::{XnuAdrenoProfile, iokit::IoKitAdrenoTransport};
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        let transport = match IoKitAdrenoTransport::open_with_profile(
             accelerator_port,
+            if profile == 1 { XnuAdrenoProfile::Surface } else { XnuAdrenoProfile::Standard },
         ) {
             Ok(t) => t,
             Err(_) => return NM_V2_ERR_BACKEND,
@@ -1502,6 +1524,9 @@ pub extern "C" fn nm_v2_device_create(
         #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
         let transport = {
             let _ = accelerator_port;
+            if profile != 0 {
+                return NM_V2_ERR_UNSUPPORTED;
+            }
             backend_xnu_adreno::transport::MockXnuTransport::default()
         };
 
@@ -11118,7 +11143,12 @@ pub extern "C" fn nm_v2_wait_fence(
                     }
                 }
                 if !hw_already_retired {
-                    match backend_xnu_adreno::transport::iokit::wait_fence_tunnel_raw(
+                    let wait = if d.surface_transport {
+                        backend_xnu_adreno::transport::iokit::wait_surface_fence_tunnel_raw
+                    } else {
+                        backend_xnu_adreno::transport::iokit::wait_fence_tunnel_raw
+                    };
+                    match wait(
                         connect,
                         selector,
                         fence_value,

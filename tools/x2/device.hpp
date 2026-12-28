@@ -9,7 +9,7 @@
 #include "../../objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h"
 
 @protocol X2Offscreen
-+ (id<MTLDevice>)newDeviceWithService:(io_service_t)port;
++ (id<MTLDevice>)newDeviceWithService:(io_service_t)port transportProfile:(uint32_t)profile;
 + (BOOL)snapshot:(id<MTLDevice>)device counters:(NmV2TelemetrySnapshot *)counters;
 @end
 
@@ -24,7 +24,7 @@ static Class<X2Offscreen> loadX2() {
     }
     Class cls = bundle.principalClass;
     if (![NSStringFromClass(cls) isEqual:@"AdrenoX285MetalDevice"] ||
-        ![cls respondsToSelector:@selector(newDeviceWithService:)] ||
+        ![cls respondsToSelector:@selector(newDeviceWithService:transportProfile:)] ||
         ![cls respondsToSelector:@selector(snapshot:counters:)] ||
         ![[NSBundle bundleForClass:cls].bundlePath isEqual:bundle.bundlePath]) return Nil;
     return cls;
@@ -59,7 +59,7 @@ static id<MTLDevice> openX2(Class<X2Offscreen> plugin, bool host) {
         IOObjectRelease(it);
     }
     if (!service) return nil;
-    id<MTLDevice> dev = [plugin newDeviceWithService:service];
+    id<MTLDevice> dev = [plugin newDeviceWithService:service transportProfile:NM_V2_SURFACE];
     IOObjectRelease(service);
     if (![NSStringFromClass([dev class]) isEqual:@"NMV2AdrenoX285Device"] ||
         ![dev.name isEqual:@"Qualcomm Adreno X2-85 (NativeMetal V2)"]) return nil;

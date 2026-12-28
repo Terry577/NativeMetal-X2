@@ -48,7 +48,20 @@ where
     None
 }
 
+/// Select the kernel protocol independently of the physical GPU. The same
+/// Qualcomm chip can run behind either a standard or a Surface user client.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum XnuAdrenoProfile {
+    #[default]
+    Standard,
+    Surface,
+}
+
 pub trait XnuAdrenoTransport: Send {
+    fn profile(&self) -> XnuAdrenoProfile {
+        XnuAdrenoProfile::Standard
+    }
+
     /// Executes a tunneled `NativeAdrenoABI` v2 method (`magic = 'NTNL', method, input`)
     /// through an admitted `AGXAccelerator` `0x4147` selector (or `0xC0DE` mailbox fallback).
     fn call_tunnel(
@@ -60,6 +73,11 @@ pub trait XnuAdrenoTransport: Send {
 
     /// Maps a BO's CPU view (`IOConnectMapMemory64` using token returned by `BoCpuMap`).
     fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError>;
+
+    /// Surface owned BOs require kIOMapWriteCombineCache. Mocks may share their ordinary view.
+    fn map_cpu_view_wc(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
+        self.map_cpu_view(token)
+    }
 
     /// Unmaps a previously mapped BO CPU view (`IOConnectUnmapMemory64`).
     fn unmap_cpu_view(&mut self, token: u32, addr: *mut u8) -> Result<(), XnuAdrenoError>;
@@ -105,6 +123,7 @@ pub mod iokit {
 
     const KERN_SUCCESS: KernReturn = 0;
     const K_IO_MAP_ANYWHERE: u32 = 1;
+    const K_IO_MAP_WRITE_COMBINE_CACHE: u32 = 4 << 8;
 
     #[link(name = "IOKit", kind = "framework")]
     unsafe extern "C" {
@@ -148,6 +167,7 @@ pub mod iokit {
     pub struct IoKitAdrenoTransport {
         connect: IoConnect,
         channel: TransportChannel,
+        profile: XnuAdrenoProfile,
     }
 
     // SAFETY: Exclusively owned behind `&mut self` (and `Mutex` in `NmV2Device`).
@@ -211,6 +231,21 @@ pub mod iokit {
         connect: IoConnect,
         token: u32,
     ) -> Result<(*mut u8, usize), XnuAdrenoError> {
+        map_cpu_view_with_options(connect, token, K_IO_MAP_ANYWHERE)
+    }
+
+    pub(crate) fn map_surface_cpu_view_raw(
+        connect: IoConnect,
+        token: u32,
+    ) -> Result<(*mut u8, usize), XnuAdrenoError> {
+        map_cpu_view_with_options(connect, token, K_IO_MAP_ANYWHERE | K_IO_MAP_WRITE_COMBINE_CACHE)
+    }
+
+    fn map_cpu_view_with_options(
+        connect: IoConnect,
+        token: u32,
+        options: u32,
+    ) -> Result<(*mut u8, usize), XnuAdrenoError> {
         let mut addr: MachVmAddress = 0;
         let mut size: MachVmSize = 0;
         let kr = unsafe {
@@ -220,7 +255,7 @@ pub mod iokit {
                 mach_task_self(),
                 &mut addr,
                 &mut size,
-                K_IO_MAP_ANYWHERE,
+                options,
             )
         };
         if kr != KERN_SUCCESS || addr == 0 || size == 0 {
@@ -305,6 +340,18 @@ pub mod iokit {
         Ok(())
     }
 
+    /// Surface Method 6 limits each call to 100 ms, even for a longer user timeout.
+    pub fn wait_surface_fence_tunnel_raw(
+        connect: IoConnect,
+        selector: u32,
+        fence_value: u64,
+        timeout_ns: u64,
+    ) -> Result<(), XnuAdrenoError> {
+        crate::surface::wait(timeout_ns, |slice| {
+            wait_fence_tunnel_raw(connect, selector, fence_value, slice)
+        })
+    }
+
     /// Executes `IOConnectUnmapMemory64` + `BO_CPU_UNMAP` + `BO_FREE` directly on a `Tunnel`-mode
     /// IOKit connection without holding `DeviceInner`'s mutex so GPU submits and worker threads
     /// never stall behind kernel page-unwire/SMMU-unmap syscalls during fence retirement.
@@ -379,6 +426,18 @@ pub mod iokit {
         /// probes sandbox-admitted selectors `0..256` with `{0x4e544e4c, 0xffffffff}`,
         /// and falls back to the `0xC0DE` shared mailbox page if no selector is admitted (#179.3).
         pub fn open(accelerator_service: IoService) -> Result<Self, XnuAdrenoError> {
+            Self::open_with_profile(accelerator_service, XnuAdrenoProfile::Standard)
+        }
+
+        /// Explicit Surface application protocol. Never selected by chip ID.
+        pub fn open_surface(accelerator_service: IoService) -> Result<Self, XnuAdrenoError> {
+            Self::open_with_profile(accelerator_service, XnuAdrenoProfile::Surface)
+        }
+
+        pub fn open_with_profile(
+            accelerator_service: IoService,
+            profile: XnuAdrenoProfile,
+        ) -> Result<Self, XnuAdrenoError> {
             if accelerator_service == 0 {
                 return Err(XnuAdrenoError::InvalidArgument("null accelerator io_service_t"));
             }
@@ -400,7 +459,7 @@ pub mod iokit {
             probe_hdr[4..8].copy_from_slice(&NATIVE_ADRENO_PROBE_METHOD.to_le_bytes());
 
             let mut last_kr: IoReturn = -1;
-            if let Some(selector) = discover_tunnel_selector(|s| {
+            let mut probe = |s| {
                 let st = unsafe {
                     IOConnectCallStructMethod(
                         connect,
@@ -413,10 +472,24 @@ pub mod iokit {
                 };
                 last_kr = st;
                 st
-            }) {
+            };
+            let selector = match profile {
+                XnuAdrenoProfile::Standard => discover_tunnel_selector(probe),
+                XnuAdrenoProfile::Surface => (probe(0) == KERN_SUCCESS).then_some(0),
+            };
+            if let Some(selector) = selector {
                 return Ok(Self {
                     connect,
+                    profile,
                     channel: TransportChannel::Tunnel { selector },
+                });
+            }
+
+            if profile == XnuAdrenoProfile::Surface {
+                unsafe { let _ = IOServiceClose(connect); }
+                return Err(XnuAdrenoError::IoKitError {
+                    method: NATIVE_ADRENO_PROBE_METHOD,
+                    status: last_kr,
                 });
             }
 
@@ -440,6 +513,7 @@ pub mod iokit {
                 if magic == NATIVE_ADRENO_MAILBOX_MAGIC {
                     return Ok(Self {
                         connect,
+                        profile,
                         channel: TransportChannel::Mailbox {
                             base,
                             seq: 0,
@@ -578,6 +652,10 @@ pub mod iokit {
     }
 
     impl XnuAdrenoTransport for IoKitAdrenoTransport {
+        fn profile(&self) -> XnuAdrenoProfile {
+            self.profile
+        }
+
         fn supports_submit(&self) -> bool {
             !self.is_mailbox()
         }
@@ -639,25 +717,11 @@ pub mod iokit {
         }
 
         fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
-            let mut addr: MachVmAddress = 0;
-            let mut size: MachVmSize = 0;
-            let kr = unsafe {
-                IOConnectMapMemory64(
-                    self.connect,
-                    token,
-                    mach_task_self(),
-                    &mut addr,
-                    &mut size,
-                    K_IO_MAP_ANYWHERE,
-                )
-            };
-            if kr != KERN_SUCCESS || addr == 0 || size == 0 {
-                return Err(XnuAdrenoError::IoKitError {
-                    method: method::BO_CPU_MAP,
-                    status: kr,
-                });
-            }
-            Ok((addr as *mut u8, size as usize))
+            map_cpu_view_raw(self.connect, token)
+        }
+
+        fn map_cpu_view_wc(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
+            map_surface_cpu_view_raw(self.connect, token)
         }
 
         fn unmap_cpu_view(&mut self, token: u32, addr: *mut u8) -> Result<(), XnuAdrenoError> {
@@ -1526,3 +1590,6 @@ impl XnuAdrenoTransport for MockXnuTransport {
         }
     }
 }
+
+#[cfg(test)]
+mod surface_tests;

@@ -1321,12 +1321,12 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
     std::atomic<uint32_t> _liveShadowRootCount;
     std::atomic<bool> _hasFaultedDirectRanges;
 }
-- (instancetype)initWithAcceleratorPort:(io_service_t)port;
+- (instancetype)initWithAcceleratorPort:(io_service_t)port transportProfile:(uint32_t)profile;
 - (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf;
 @end
 
 @implementation NMV2BackendBox
-- (instancetype)initWithAcceleratorPort:(io_service_t)port {
+- (instancetype)initWithAcceleratorPort:(io_service_t)port transportProfile:(uint32_t)profile {
     self = [super init];
     if (!self || (!port && !kNMV2AllowNullAcceleratorPort)) return nil;
     if (port) {
@@ -1339,7 +1339,7 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
     _didModifyFastLock = OS_UNFAIR_LOCK_INIT;
     _liveShadowRootCount.store(0u, std::memory_order_relaxed);
     _hasFaultedDirectRanges.store(false, std::memory_order_relaxed);
-    if (nm_v2_device_create((uint32_t)port, &_dev) != NM_V2_OK || !_dev) {
+    if (nm_v2_device_create_with_profile((uint32_t)port, profile, &_dev) != NM_V2_OK || !_dev) {
         if (_acceleratorPort) IOObjectRelease(_acceleratorPort);
         _acceleratorPort = 0;
         return nil;
@@ -2734,7 +2734,7 @@ struct NMV2AirInFlightCompile {
                        NMV2AirCacheKeyHash> _airInFlight;
 #endif
 }
-- (instancetype)initWithAcceleratorPort:(io_service_t)port;
+- (instancetype)initWithAcceleratorPort:(io_service_t)port transportProfile:(uint32_t)profile;
 #if NM_V2_HAS_AIR_COMPILER
 - (std::shared_ptr<NmAirCompiler>)_acquireAirCompiler;
 - (void)_releaseAirCompiler:(std::shared_ptr<NmAirCompiler>)comp;
@@ -3004,13 +3004,13 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
 }
 
 @implementation NMV2DeviceState
-- (instancetype)initWithAcceleratorPort:(io_service_t)port {
+- (instancetype)initWithAcceleratorPort:(io_service_t)port transportProfile:(uint32_t)profile {
     self = [super init];
     if (!self) return nil;
 #ifndef NM_V2_HOST_TEST
     if (!port) return nil;
 #endif
-    _backendBox = [[NMV2BackendBox alloc] initWithAcceleratorPort:port];
+    _backendBox = [[NMV2BackendBox alloc] initWithAcceleratorPort:port transportProfile:profile];
     if (!_backendBox) return nil;
     _acceleratorPort = _backendBox->_acceleratorPort;
     _dev = _backendBox->_dev;
@@ -11348,7 +11348,7 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
 #if defined(NM_ADRENO_X2_85)
 // No MetalPluginClassName registration. Only the offscreen harness invokes this class.
 @interface AdrenoX285MetalDevice : NSObject
-+ (id<MTLDevice>)newDeviceWithService:(io_service_t)port;
++ (id<MTLDevice>)newDeviceWithService:(io_service_t)port transportProfile:(uint32_t)profile;
 + (BOOL)snapshot:(id<MTLDevice>)device counters:(NmV2TelemetrySnapshot *)counters;
 @end
 #else
@@ -39860,11 +39860,11 @@ static void nm_v2_start_gpu_scanout_thread(io_service_t port, id<MTLDevice> devi
 
 #if defined(NM_ADRENO_X2_85)
 @implementation AdrenoX285MetalDevice
-+ (id<MTLDevice>)newDeviceWithService:(io_service_t)port {
++ (id<MTLDevice>)newDeviceWithService:(io_service_t)port transportProfile:(uint32_t)profile {
     if (!port || !getprogname() || !strcmp(getprogname(), "WindowServer")) return nil;
     const char *enable = getenv("NM_ADRENO_X2_85");
     if (!enable || strcmp(enable, "offscreen")) return nil;
-    NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
+    NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port transportProfile:profile];
     if (!state) return nil;
     auto compiler = [state _acquireAirCompiler];
     if (!compiler) return nil;
@@ -39905,7 +39905,7 @@ static void nm_v2_start_gpu_scanout_thread(io_service_t port, id<MTLDevice> devi
     if (!port || !nm_check_publish_marker()) {
         return nil;
     }
-    NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
+    NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port transportProfile:NM_V2_STANDARD];
     if (!state) {
         return nil;
     }
@@ -39922,7 +39922,7 @@ static void nm_v2_start_gpu_scanout_thread(io_service_t port, id<MTLDevice> devi
 
 #ifdef NM_V2_HOST_TEST
 extern "C" id<MTLDevice> nm_v2_create_host_test_device(void) {
-    NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:0];
+    NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:0 transportProfile:NM_V2_STANDARD];
     if (!state) return nil;
     Class cls = nm_v2_metal_device_class();
     if (!cls) return nil;
