@@ -7103,6 +7103,65 @@ pub extern "C" fn nm_v2_batch_signal_event(
     })
 }
 
+#[cfg(any(test, feature = "host-mock"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_host_test_copy_last_frozen_batch(
+    dev: *mut NmV2Device,
+    out_buf: *mut u8,
+    buf_cap: usize,
+    out_len: *mut usize,
+    out_as_gen: *mut u64,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || out_len.is_null() || out_as_gen.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let n = g.last_frozen_batch_bytes.len();
+        unsafe {
+            *out_len = n;
+            *out_as_gen = g.last_frozen_as_gen;
+        }
+        if n == 0 {
+            return NM_V2_OK;
+        }
+        if out_buf.is_null() || buf_cap < n {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(g.last_frozen_batch_bytes.as_ptr(), out_buf, n);
+        }
+        NM_V2_OK
+    })
+}
+
+/// Record a 64-bit GPU `CP_ALWAYS_ON_COUNTER` (19.2 MHz) sample into `dst` at `dst_offset`
+/// (8-byte aligned) at this point of the batch. Used for opt-in real GPU command-buffer times.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_write_timestamp(
+    batch: *mut NmV2CommandBatch,
+    dst_id: u64,
+    dst_gen: u32,
+    dst_kind: u16,
+    dst_flags: u16,
+    dst_offset: u64,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || dst_id == 0 || (dst_offset & 7) != 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        p.write_timestamp(token_from_raw(dst_id, dst_gen, dst_kind, dst_flags), dst_offset);
+        NM_V2_OK
+    })
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn nm_v2_batch_wait_event(
